@@ -1,6 +1,22 @@
+import { isDeleteRequest } from './billDeletion.js'
+import { mergeDeletionFilter } from './deleteConversation.js'
 import { screenBoundary } from './boundary'
 
-export function demoPlan({ text, pending }, categories, month) {
+export function demoPlan({ text, pending, deleteContext }, categories, month) {
+  if (deleteContext || isDeleteRequest(text)) {
+    if (pending) return { kind: 'CLARIFY', pending, message: '请先完成或取消当前记账，再开始删除。' }
+    const amount = text.match(/(\d+(?:\.\d+)?)\s*(?:元|块)/)?.[1]
+    const result = mergeDeletionFilter(text, {
+      deleteRequested: true, amount: amount == null ? null : Number(amount),
+      category: categories.find(category => text.includes(category)),
+      useReference: /刚才|刚刚|上一笔|这笔|那笔/.test(text),
+    }, deleteContext?.filter, false, true)
+    return result.error ? {kind: 'CLARIFY', message: result.error}
+      : {kind: 'DELETE', deletion: result.filter}
+  }
+  if (/(?:编号|号账单|这个账单|#)/.test(text)) {
+    return { kind: 'CLARIFY', message: '想查看、修改还是删除这笔账单？' }
+  }
   // 演示模式不请求后端，越界请求在本地按同一套规则拒答
   const refused = screenBoundary(text)
   if (refused) return { kind: 'REFUSE', pending, message: refused.reply }

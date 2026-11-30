@@ -54,7 +54,50 @@ public class AiController {
             return ResponseEntity.ok(ApiResponse.ok(
                     new ChatPlan(ChatPlan.Kind.REFUSE, verdict.get().reply(), null, null, pending)));
         }
-        List<ChatPlan.Turn> history = request.history() == null ? List.of() : request.history();
+        List<ChatPlan.Turn> history = cleanHistory(request.history());
+        DeleteFilter.Context context;
+        try {
+            context = DeleteFilter.cleanContext(request.deleteContext());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(ApiResponse.fail(40001, e.getMessage()));
+        }
+        if (context == null && pending == null && !request.text().matches("(?s).*(删除|删掉|删了|删|查看|查询|改|更正).*")
+                && request.text().matches("(?s).*(#|编号|号账单|这个账单).*")) {
+            return ResponseEntity.ok(ApiResponse.ok(new ChatPlan(ChatPlan.Kind.CLARIFY,
+                    "想查看、修改还是删除这笔账单？", null, null, null)));
+        }
+        try {
+            ChatPlan plan = ChatPlan.validate(
+                    aiClient.planChat(new ChatPlan.Request(request.text(), history, pending, context)), pending);
+            if (plan.deletion() != null) {
+                DeleteFilter filter = DeleteFilter.validate(plan.deletion(), request.text(), context);
+                plan = new ChatPlan(plan.kind(), plan.message(), null, null, null, filter);
+            }
+            return ResponseEntity.ok(ApiResponse.ok(plan));
+        } catch (RuntimeException e) {
+            return ResponseEntity.status(502).body(ApiResponse.fail(50002, "AI 暂时无法解析，请稍后重试"));
+        }
+    }
+
+    @PostMapping("/chat/delete-filter")
+    public ResponseEntity<ApiResponse<DeleteFilter>> deleteFilter(@RequestBody DeleteFilter.Request body) {
+        String text = body.text();
+        if (text == null || text.isBlank() || text.length() > 4000) {
+            return ResponseEntity.badRequest().body(ApiResponse.fail(40001, "请输入 1 至 4000 字的消息"));
+        }
+        try {
+            if (Guardrail.screen(text).isPresent()) {
+                return ResponseEntity.ok(ApiResponse.ok(new DeleteFilter(false, null, null, null, null, null, null, null, false)));
+            }
+            return ResponseEntity.ok(ApiResponse.ok(aiClient.planBillDeletion(
+                    new DeleteFilter.Request(text, cleanHistory(body.history()), DeleteFilter.cleanContext(body.deleteContext())))));
+        } catch (RuntimeException e) {
+            return ResponseEntity.status(502).body(ApiResponse.fail(50002, "AI 暂时无法识别删除条件"));
+        }
+    }
+
+    private static List<ChatPlan.Turn> cleanHistory(List<ChatPlan.Turn> input) {
+        List<ChatPlan.Turn> history = input == null ? List.of() : input;
         int start = Math.max(0, history.size() - 18);
         int userTurns = 0;
         for (int i = history.size() - 1; i >= start; i--) {
@@ -69,25 +112,7 @@ public class AiController {
                         && turn.content() != null)
                 .map(turn -> new ChatPlan.Turn(turn.role(), turn.content().substring(0, Math.min(4000, turn.content().length()))))
                 .toList();
-        try {
-            return ResponseEntity.ok(ApiResponse.ok(ChatPlan.validate(
-                    aiClient.planChat(new ChatPlan.Request(request.text(), history, pending)), pending)));
-        } catch (RuntimeException e) {
-            return ResponseEntity.status(502).body(ApiResponse.fail(50002, "AI 暂时无法解析，请稍后重试"));
-        }
-    }
-
-    @PostMapping("/chat/delete-filter")
-    public ResponseEntity<ApiResponse<AiClient.DeleteBillFilter>> deleteFilter(@RequestBody Map<String, String> body) {
-        String text = body.get("text");
-        if (text == null || text.isBlank() || text.length() > 4000) {
-            return ResponseEntity.badRequest().body(ApiResponse.fail(40001, "请输入 1 至 4000 字的消息"));
-        }
-        try {
-            return ResponseEntity.ok(ApiResponse.ok(aiClient.planBillDeletion(text)));
-        } catch (RuntimeException e) {
-            return ResponseEntity.status(502).body(ApiResponse.fail(50002, "AI 暂时无法识别删除条件"));
-        }
+        return history;
     }
 
     @PostMapping("/chat/records")

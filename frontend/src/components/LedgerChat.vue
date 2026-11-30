@@ -6,6 +6,7 @@ import { screenBoundary } from '../boundary'
 import { demoPlan } from '../chatDemo'
 import { resolveBillChange } from '../billChange'
 import { billSnapshotMatches, isDeleteRequest, matchBillsForDeletion } from '../billDeletion'
+import { confirmation, cancellation, rejection, switchingTask, explicitBillId, mergeDeletionFilter } from '../deleteConversation.js'
 import { displayBillTime, normalizeTime, shanghaiTime } from '../billTime'
 
 const props = defineProps({
@@ -16,11 +17,19 @@ const key = 'pocket-conversations-v1'
 let stored
 try { stored = JSON.parse(localStorage.getItem(key)) } catch { stored = null }
 const conversations = ref(Array.isArray(stored?.conversations) ? stored.conversations : [])
+// 删除授权只保存在内存；刷新后不能让旧解析任务锁住输入或恢复旧确认。
+for (const session of conversations.value) {
+  if (session.action?.stage === 'parse' && session.action.request?.deleteContext) {
+    session.action = null
+    session.error = ''
+  }
+}
 const selected = ref(stored?.selected || {})
 const storageError = ref('')
 const jobs = reactive(new Set())
 const historyOpen = ref(false)
 const deletions = reactive(new Map())
+let deletionRevision = 0
 const deletion = computed(() => deletions.get(current.value?.id))
 const input = ref(null)
 const transcript = ref(null)
@@ -150,53 +159,174 @@ async function changeBill(session, text) {
   emit('recorded', session.mode, { type: 'updated', month: bill.occurredAt?.slice(0, 7) })
 }
 
-async function prepareDeletion(session, text) {
-  const demo = session.mode === 'demo'
-  const rows = demo ? props.demoBills() : await allBills()
-  const plan = demo
-    ? { deleteRequested: true, merchant: rows.find(b => b.merchant && text.includes(b.merchant))?.merchant }
-    : await api.deleteFilter(text)
-  const { message, matches } = matchBillsForDeletion(rows, session.billReference || [], text, plan, props.categories)
-  if (message) {
-    addMessage(session, 'assistant', message)
-    return
+function waitingDeletion(session, filter = {}) {
+  const state = {
+    phase: 'WAITING_TARGET', filter, matches: [], selectedId: null,
+    revision: ++deletionRevision, askedId: true,
   }
-  deletions.set(session.id, { matches, selectedId: matches.length === 1 ? matches[0].id : null })
+  deletions.set(session.id, state)
+  return deletions.get(session.id)
 }
 
-function cancelDeletion() {
-  const session = current.value
-  if (jobs.has(session.id)) return
+function activeDeletion(session, revision) {
+  return conversations.value.includes(session) && deletions.get(session.id)?.revision === revision
+}
+
+async function prepareDeletion(session, text, plan, revision) {
+  const previous = deletions.get(session.id)
+  if (revision != null && !activeDeletion(session, revision)) return
+  const result = mergeDeletionFilter(text, plan, previous?.filter, previous?.askedId, session.mode === 'demo')
+  const state = waitingDeletion(session, result.filter || previous?.filter)
+  if (result.error) {
+    addMessage(session, 'assistant', result.error)
+    return
+  }
+  let matched
+  try {
+    matched = await readDeletion(session, state, text)
+  } catch (error) {
+    if (!activeDeletion(session, state.revision)) return
+    throw error
+  }
+  if (!activeDeletion(session, state.revision)) return
+  if (matched.filter) state.filter = matched.filter
+  if (matched.message) {
+    addMessage(session, 'assistant', matched.message)
+    return
+  }
+  state.matches = matched.matches
+  state.selectedId = matched.matches.length === 1 ? String(matched.matches[0].id) : null
+  state.phase = state.selectedId ? 'AWAITING_CONFIRM' : 'SELECTING'
+}
+
+async function readDeletion(session, state, text = '') {
+  const rows = session.mode === 'demo' ? props.demoBills() : await allBills()
+  return matchBillsForDeletion(rows, session.billReference || [], text, state.filter, props.categories)
+}
+
+function cancelDeletion(session = current.value) {
+  if (deletions.get(session.id)?.phase === 'SUBMITTING') return
   deletions.delete(session.id)
+  if (session.action?.stage === 'parse' && session.action.request.deleteContext) session.action = null
+  session.error = ''
   addMessage(session, 'assistant', '已取消删除。')
 }
 
-function confirmDeletion() {
-  const session = current.value
-  const pending = deletions.get(session.id)
-  const bill = pending?.matches.find(candidate => candidate.id === pending.selectedId)
-  if (!bill) return
-  run(session, async () => {
-    if (session.mode === 'demo') {
-      const rows = props.demoBills()
-      if (!billSnapshotMatches(bill, rows.find(row => row.id === bill.id))) {
-        deletions.delete(session.id)
-        throw new Error('账单已变化或不存在，请重新查找再确认')
-      }
-      localStorage.setItem('pocket-bills', JSON.stringify(rows.filter(row => row.id !== bill.id)))
-    } else await api.removeConfirmed(bill)
+function selectDeletion(id) {
+  const state = deletion.value
+  if (!state || jobs.has(current.value.id)) return
+  state.selectedId = String(id)
+  state.phase = 'AWAITING_CONFIRM'
+}
+
+async function refreshFailedDeletion(session, state, bill, uncertain) {
+  if (!activeDeletion(session, state.revision)) return
+  // 核对原编号，不能因筛选条件变化而自动换成另一笔。
+  const rows = session.mode === 'demo' ? props.demoBills() : await allBills()
+  if (!activeDeletion(session, state.revision)) return
+  const currentBill = rows.find(row => String(row.id) === String(bill.id))
+  if (!currentBill) {
     deletions.delete(session.id)
     session.billReference = (session.billReference || []).filter(id => id !== String(bill.id))
-    addMessage(session, 'assistant', `已删除账单 #${bill.id}：${displayBillTime(bill)} · ¥${props.money(bill.amount)}。`)
+    addMessage(session, 'assistant', uncertain
+      ? '该账单当前已不存在，无法判断上次请求是否完成。' : '该账单已不存在，请重新指定目标。')
     emit('recorded', session.mode, { type: 'deleted', month: bill.occurredAt?.slice(0, 7) })
+    return
+  }
+  state.matches = [{ ...currentBill }]
+  state.selectedId = String(currentBill.id)
+  state.phase = 'AWAITING_CONFIRM'
+  state.revision = ++deletionRevision
+  addMessage(session, 'assistant', billSnapshotMatches(bill, currentBill)
+    ? '未确认删除完成，账单仍在。请核对后再次确认。'
+    : '账单已变化，已重新展示最新内容，请再次确认。')
+}
+
+function confirmDeletion(session = current.value) {
+  const state = deletions.get(session.id)
+  if (jobs.has(session.id) || state?.phase !== 'AWAITING_CONFIRM') return
+  const bill = state.matches.find(candidate => String(candidate.id) === state.selectedId)
+  if (!bill) return
+  state.phase = 'SUBMITTING'
+  const revision = state.revision
+  run(session, async () => {
+    try {
+      if (session.mode === 'demo') {
+        const rows = props.demoBills()
+        if (!billSnapshotMatches(bill, rows.find(row => String(row.id) === String(bill.id)))) {
+          const error = new Error('账单已变化或不存在')
+          error.code = 40901
+          throw error
+        }
+        localStorage.setItem('pocket-bills', JSON.stringify(rows.filter(row => String(row.id) !== String(bill.id))))
+      } else await api.removeConfirmed(bill)
+      if (!activeDeletion(session, revision)) return
+      deletions.delete(session.id)
+      session.billReference = (session.billReference || []).filter(id => id !== String(bill.id))
+      addMessage(session, 'assistant', `已删除账单 #${bill.id}：${displayBillTime(bill)} · ¥${props.money(bill.amount)}。`)
+      emit('recorded', session.mode, { type: 'deleted', month: bill.occurredAt?.slice(0, 7) })
+    } catch (error) {
+      if (!activeDeletion(session, revision)) return
+      state.phase = 'WAITING_TARGET'
+      state.selectedId = null
+      state.matches = []
+      if (error.code === 40901 || !error.code) {
+        await refreshFailedDeletion(session, state, bill, error.code !== 40901)
+      } else {
+        throw error
+      }
+    }
   })
 }
 
 async function runAction(session) {
   if (session.action?.stage === 'parse') {
-    const { request, month } = session.action
-    const apiRequest = {text:request.text,history:request.history,pending:request.pending ? {...request.pending,draft:request.pending.draft ? Object.fromEntries(Object.entries(request.pending.draft).filter(([k])=>k!=='timePrecision')) : null} : null}
-    const plan = session.mode === 'demo' ? demoPlan(request, props.categories, month) : await api.chat(apiRequest)
+    const action = session.action
+    const { request, month } = action
+    const apiRequest = {
+      text: request.text, history: request.history, deleteContext: request.deleteContext,
+      pending: request.pending ? {
+        ...request.pending,
+        draft: request.pending.draft
+          ? Object.fromEntries(Object.entries(request.pending.draft).filter(([key]) => key !== 'timePrecision')) : null,
+      } : null,
+    }
+    let plan
+    try {
+      plan = session.mode === 'demo' ? demoPlan(request, props.categories, month) : await api.chat(apiRequest)
+    } catch (error) {
+      if (session.action !== action || !conversations.value.includes(session)) return
+      if (request.deleteContext && activeDeletion(session, action.revision)) {
+        // 只结束失败的解析，保留删除条件，让下一条补充替换原请求。
+        session.action = null
+        waitingDeletion(session, deletions.get(session.id).filter)
+        session.error = error.message || '删除条件解析失败'
+        addMessage(session, 'assistant', '这次未能解析删除条件，尚未执行删除。请直接补充账单编号、金额或日期，例如“编号161”或“昨天25元那笔”；也可以输入“取消删除”。')
+        return
+      }
+      throw error
+    }
+    if (session.action !== action || !conversations.value.includes(session)) return
+    if (request.deleteContext && !activeDeletion(session, action.revision)) {
+      session.action = null
+      return
+    }
+    if (plan.kind === 'DELETE' || (plan.kind === 'CLARIFY' && plan.deletion?.deleteRequested)) {
+      session.action = null
+      if (session.pending) {
+        addMessage(session, 'assistant', '请先完成或取消当前记账，再开始删除。')
+        return
+      }
+      await prepareDeletion(session, request.text, plan.deletion, action.revision)
+      return
+    }
+    if (request.deleteContext) {
+      session.action = null
+      addMessage(session, 'assistant', ['RECORD', 'QUERY', 'RECORD_THEN_QUERY'].includes(plan.kind)
+        ? '当前正在处理删除，若要改做记账、查账或修改，请先取消删除。'
+        : plan.message || '请补充账单编号、金额或日期。')
+      return
+    }
     if(plan.draft) plan.draft=normalizeTime(plan.draft,request,request.pending?.draft)
     if(plan.pending?.draft) plan.pending.draft=plan.draft || normalizeTime(plan.pending.draft,request,request.pending?.draft)
     session.action = null
@@ -244,34 +374,89 @@ async function run(session, task) {
 function submit() {
   const session = current.value
   const text = session.input.trim()
-  if (!text || session.action || deletion.value || jobs.has(session.id)) return
-  // 边界拒答优先于「删除」「改金额」等快捷通道：否则「删除所有账单」会走进单笔删除流程
+  if (!text || session.action || jobs.has(session.id)) return
+  session.input = ''
   const refused = screenBoundary(text)
   if (refused) {
-    session.input = ''
     addMessage(session, 'user', text)
     addMessage(session, 'assistant', refused.reply, 'REFUSE')
-    persist()
     return
   }
-  if (isDeleteRequest(text)) {
-    session.input = ''
-    addMessage(session, 'user', text)
-    if (/改成|改为|改到|更正为/.test(text)) {
-      addMessage(session, 'assistant', '这句话同时提到了删除和改金额。请单独说明你要删除，还是修改金额。')
-    } else run(session, () => prepareDeletion(session, text))
-    return
+  const state = deletions.get(session.id)
+  if (state) {
+    if (cancellation(text)) {
+      addMessage(session, 'user', text)
+      cancelDeletion(session)
+      return
+    }
+    if (rejection(text)) {
+      waitingDeletion(session, {})
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', '请重新告诉我账单编号、金额或日期。')
+      return
+    }
+    if (confirmation(text)) {
+      addMessage(session, 'user', text)
+      if (state.phase === 'AWAITING_CONFIRM') confirmDeletion(session)
+      else addMessage(session, 'assistant', '请先指定或选择一笔账单，再确认删除。')
+      return
+    }
+    if (switchingTask(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', '当前正在处理删除，若要改做记账、查账或修改，请先取消删除。')
+      return
+    }
+    const explicit = explicitBillId(text, state.phase === 'WAITING_TARGET' && state.askedId)
+    if (explicit.id || explicit.error) {
+      addMessage(session, 'user', text)
+      run(session, () => prepareDeletion(session, text, {}, state.revision))
+      return
+    }
+    // 有新条件时先使旧快照失效，模型返回后才可展示新的确认卡。
+    waitingDeletion(session, state.filter)
+  } else {
+    if (confirmation(text) || rejection(text) || cancellation(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', '当前没有待确认的删除，请重新指定账单并查看确认卡。')
+      return
+    }
+    if (isDeleteRequest(text) && switchingTask(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', '请单独说明要删除，还是记账、查询或修改。')
+      return
+    }
+    const mention = explicitBillId(text)
+    if ((mention.id || mention.error) && !isDeleteRequest(text) && !switchingTask(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', mention.error || '想查看、修改还是删除这笔账单？')
+      return
+    }
+    if (/改|更正|记错|不是/.test(text) && !session.pending) {
+      addMessage(session, 'user', text)
+      run(session, () => changeBill(session, text))
+      return
+    }
   }
-  if (/改|更正|记错|不是/.test(text) && !session.pending) {
-    session.input=''; addMessage(session,'user',text)
-    run(session,()=>changeBill(session,text)); return
+  if (!state && isDeleteRequest(text)) {
+    if (session.pending) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', '请先完成或取消当前记账，再开始删除。')
+      return
+    }
+    waitingDeletion(session, { deleteRequested: true, useReference: false })
   }
+  const active = deletions.get(session.id)
   const chatMessages = session.messages.filter(message => message.kind !== 'ADVICE')
   const userMessages = chatMessages.flatMap((message, index) => message.role === 'user' ? [index] : [])
   const start = userMessages.at(-6) ?? 0
   const history = chatMessages.slice(start).map(({ role, content }) => ({ role, content }))
-  session.action = { stage: 'parse', month: props.month, request: { text, history, pending: session.pending, sentAt: Date.now() } }
-  session.input = ''
+  session.action = {
+    stage: 'parse', month: props.month, revision: active?.revision,
+    request: {
+      text, history, pending: session.pending, sentAt: Date.now(),
+      deleteContext: active ? { operation: 'DELETE', filter: active.filter } : null,
+    },
+  }
   addMessage(session, 'user', text)
   run(session, () => runAction(session))
 }
@@ -292,7 +477,7 @@ async function upload(event) {
   const file = event.target.files?.[0]
   event.target.value = ''
   const session = current.value
-  if (!file || session.action || session.pending || jobs.has(session.id)) return
+  if (!file || session.action || session.pending || deletions.has(session.id) || jobs.has(session.id)) return
   if (session.mode === 'demo') {
     session.error = '小票识别需要在账本设置中连接后端。'
     return
@@ -318,11 +503,13 @@ async function upload(event) {
       @click="historyOpen = !historyOpen">会话历史</button>
     <aside class="chat-history" :class="{ 'chat-history-open': historyOpen }" aria-label="会话历史">
       <button class="secondary" type="button" @click="newChat"><Plus :size="16"/>新建会话</button>
-      <div v-for="session in visibleHistory" :key="session.id" class="chat-history-item">
-        <button class="chat-select" :aria-current="session.id === current.id ? 'true' : undefined"
-          @click="select(session.id)">{{ session.messages[0]?.content || '新会话' }}</button>
-        <button class="icon" type="button" aria-label="删除会话" :disabled="jobs.has(session.id)"
-          @click="deleteChat(session)"><Trash2 :size="15"/></button>
+      <div class="chat-history-list">
+        <div v-for="session in visibleHistory" :key="session.id" class="chat-history-item">
+          <button class="chat-select" :aria-current="session.id === current.id ? 'true' : undefined"
+            @click="select(session.id)">{{ session.messages[0]?.content || '新会话' }}</button>
+          <button class="icon" type="button" aria-label="删除会话" :disabled="jobs.has(session.id)"
+            @click="deleteChat(session)"><Trash2 :size="15"/></button>
+        </div>
       </div>
     </aside>
     <div class="chat-main">
@@ -344,24 +531,34 @@ async function upload(event) {
             type="button" :disabled="jobs.has(current.id) || !!current.action || !!deletion" @click="confirmReceipt">确认入账</button>
         </div>
       </div>
-      <fieldset v-if="deletion" class="chat-draft delete-preview" :disabled="jobs.has(current.id)">
-        <legend>{{ deletion.matches.length === 1 ? '确认要删除的账单' : '找到 ' + deletion.matches.length + ' 笔账单，请选择一笔' }}</legend>
-        <div class="delete-candidates">
-        <div v-for="bill in deletion.matches" :key="bill.id">
-          <label>
-            <input v-if="deletion.matches.length > 1" v-model="deletion.selectedId" type="radio"
-              :name="'delete-bill-' + current.id" :value="bill.id">
-            #{{ bill.id }} · {{ displayBillTime(bill) }} · {{ bill.category }} · ¥{{ money(bill.amount) }}
-            <span v-if="bill.merchant"> · {{ bill.merchant }}</span>
-            <span v-if="bill.note"> · {{ bill.note }}</span>
-          </label>
-        </div>
-        </div>
-        <div class="delete-actions">
-          <button class="secondary" type="button" @click="cancelDeletion">取消</button>
-          <button class="primary" type="button" :disabled="deletion.selectedId == null" @click="confirmDeletion">确认删除</button>
-        </div>
-      </fieldset>
+      <div v-if="deletion?.phase === 'WAITING_TARGET'" class="chat-actions" role="status">
+        <span>请在下面继续补充账单编号、金额或日期。</span>
+        <button class="secondary" type="button" @click="cancelDeletion(current)">取消删除</button>
+      </div>
+      <section v-if="deletion && deletion.matches.length" class="chat-draft delete-preview"
+        :aria-labelledby="'delete-preview-title-' + current.id">
+        <h3 class="delete-preview-title" :id="'delete-preview-title-' + current.id">
+          {{ deletion.matches.length === 1 ? '确认要删除的账单' : '找到 ' + deletion.matches.length + ' 笔账单，请选择一笔' }}
+        </h3>
+        <fieldset class="delete-preview-fields" :disabled="jobs.has(current.id)"
+          :aria-labelledby="'delete-preview-title-' + current.id">
+          <div class="delete-candidates">
+            <div v-for="bill in deletion.matches" :key="bill.id">
+              <label>
+                <input v-if="deletion.matches.length > 1" v-model="deletion.selectedId" type="radio" @change="selectDeletion(bill.id)"
+                  :name="'delete-bill-' + current.id" :value="String(bill.id)">
+                #{{ bill.id }} · {{ displayBillTime(bill) }} · {{ bill.category }} · ¥{{ money(bill.amount) }}
+                <span v-if="bill.merchant"> · {{ bill.merchant }}</span>
+                <span v-if="bill.note"> · {{ bill.note }}</span>
+              </label>
+            </div>
+          </div>
+          <div class="delete-actions">
+            <button class="secondary" type="button" @click="cancelDeletion(current)">取消</button>
+            <button class="primary" type="button" :disabled="deletion.selectedId == null" @click="confirmDeletion(current)">确认删除</button>
+          </div>
+        </fieldset>
+      </section>
       <p v-if="current.error || storageError" class="budget-error" role="alert">{{ current.error || storageError }}</p>
       <p v-if="jobs.has(current.id)" role="status">正在处理…</p>
       <button v-else-if="current.action" class="secondary" type="button" @click="retry">
@@ -369,9 +566,10 @@ async function upload(event) {
       </button>
       <form @submit.prevent="submit">
         <div class="ai-input">
-          <input ref="input" v-model="current.input" maxlength="4000" placeholder="说说你想记的消费，或问问账本"
-            aria-label="AI 输入" :disabled="jobs.has(current.id) || !!current.action || !!deletion">
-          <button class="send" :disabled="!current.input.trim() || jobs.has(current.id) || !!current.action || !!deletion"
+          <input ref="input" v-model="current.input" maxlength="4000"
+            :placeholder="deletion?.phase === 'WAITING_TARGET' ? '继续补充账单编号、金额或日期…' : '说说你想记的消费，或问问账本'"
+            aria-label="AI 输入" :disabled="jobs.has(current.id) || !!current.action">
+          <button class="send" :disabled="!current.input.trim() || jobs.has(current.id) || !!current.action"
             aria-label="发送"><Send :size="19"/></button>
         </div>
         <div class="chat-actions">

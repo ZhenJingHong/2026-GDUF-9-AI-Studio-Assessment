@@ -1,4 +1,5 @@
 import { shanghaiTime } from './billTime.js'
+import { explicitBillId } from './deleteConversation.js'
 
 export function isDeleteRequest(text) {
   return /删除|删掉|删了|(?:把|将|帮我|请|想)\s*删|^删|(?:那笔|这笔|账单).{0,12}删|取消.{0,4}(?:那笔|这笔|刚才)/.test(text)
@@ -16,7 +17,9 @@ export function matchBillsForDeletion(rows, reference, text, plan, categories, n
   }
 
   // Explicit values take precedence over the model and any earlier bill reference.
-  const ids = [...text.matchAll(/#([A-Za-z0-9-]+)/g)].map(m => m[1])
+  const explicit = explicitBillId(text)
+  if (explicit.error) return { message: explicit.error }
+  const ids = explicit.id ? [explicit.id] : []
   const amounts = [...text.matchAll(/(?<![\d.\-])(\d+(?:\.\d+)?)\s*(?:元|块)/g)].map(m => Number(m[1]))
   const dates = [...text.matchAll(/\d{4}-\d{2}-\d{2}|前天|昨天|今天/g)].map(([value]) =>
     /^\d/.test(value) ? value : shanghaiTime(now - ({ 前天: 2, 昨天: 1, 今天: 0 }[value]) * 86400000).slice(0, 10))
@@ -25,7 +28,7 @@ export function matchBillsForDeletion(rows, reference, text, plan, categories, n
     return { message: '描述里有多组条件，请一次指定一笔账单。' }
   }
 
-  const id = ids[0]
+  const id = ids[0] ?? plan.billId
   const amount = amounts[0] ?? plan.amount
   const date = new Set(dates).size === 1 && !/(?:从|自|以来|起|之前|之后|截至|以前|以后)/.test(text) ? dates[0] : null
   const start = date ?? plan.start
@@ -60,7 +63,8 @@ export function matchBillsForDeletion(rows, reference, text, plan, categories, n
       && (!merchant || bill.merchant?.toLowerCase().includes(merchant.toLowerCase()))
       && (!useReference || reference.includes(String(bill.id)))
   })
-  return matches.length ? { matches } : { message: '没有找到同时符合这些条件的单笔账单。可以换个条件再找。' }
+  const filter = { ...plan, billId: id, amount, start, end, category, merchant, time, useReference }
+  return matches.length ? { matches, filter } : { filter, message: '没有找到同时符合这些条件的单笔账单。可以换个条件再找。' }
 }
 
 export function billSnapshotMatches(a, b) {

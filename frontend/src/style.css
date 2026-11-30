@@ -15,13 +15,26 @@
   overflow: hidden;
 }
 .chat-history {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  min-height: 0;
   padding: 18px 12px;
   border-right: 1px solid #e8ece4;
   background: #fafbf8;
-  overflow-y: auto;
-  max-height: 560px;
+  overflow: hidden;
+  max-height: none;
 }
-.chat-history > .secondary { margin: 0 0 12px 4px; }
+.chat-history > .secondary {
+  flex-shrink: 0;
+  align-self: flex-start;
+  margin: 0 0 12px 4px;
+}
+.chat-history-list {
+  min-height: 0;
+  max-height: 480px;
+  overflow-y: auto;
+}
 .chat-history-item { display: flex; gap: 3px; align-items: center; margin-bottom: 4px; }
 .chat-select {
   flex: 1;
@@ -97,7 +110,7 @@
   .chat-history-toggle { display: inline-flex; margin: 12px 12px 0; }
   .chat-history { display: none; }
   .chat-history.chat-history-open {
-    display: block;
+    display: flex;
     position: absolute;
     inset: 50px auto 0 0;
     width: min(82%, 230px);
@@ -105,6 +118,7 @@
     z-index: 2;
     box-shadow: 8px 0 20px #15352020;
   }
+  .chat-history-list { flex: 1; max-height: none; }
   .chat-main { padding: 12px; }
   .transcript { height: 46vh; min-height: 230px; }
   .chat-message, .chat-draft { max-width: 96%; }
@@ -112,12 +126,38 @@
 
 .manual-fields{border:0;padding:0;margin:0;min-width:0}.entry-actions{display:flex;gap:9px;align-items:center;flex-shrink:0}.entry-actions .secondary{padding:11px 14px;font-size:12px}@media(max-width:600px){.title-row{flex-wrap:wrap}.entry-actions{width:100%;justify-content:flex-end}.entry-actions .primary,.entry-actions .secondary{padding:9px 12px;font-size:11px}}
 
-.delete-preview { max-width: 100%; min-width: 0; }
-.delete-preview legend { font-weight: 700; padding-inline: 5px; }
+.delete-preview {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  align-self: stretch;
+  background: #f1f5ed;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.delete-preview-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.65;
+}
+.delete-preview-fields {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
 .delete-candidates { max-height: 13rem; overflow: auto; }
 .delete-candidates label { display: block; padding: 6px 2px; overflow-wrap: anywhere; }
 .delete-candidates input { margin-right: 6px; }
-.delete-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.delete-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+.delete-preview .delete-actions button { margin-top: 0; }
 
 .overview-advice { margin-bottom: 20px; padding: 18px 22px; border: 1px solid #e1e9dd; background: #f8faf4; }
 .overview-advice-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }

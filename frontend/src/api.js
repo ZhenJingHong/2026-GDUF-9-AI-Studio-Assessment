@@ -10,11 +10,19 @@ export async function request(path, { method = 'GET', body, query } = {}) {
       body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     })
     const result = await response.json()
-    if (!response.ok) throw new Error(result.message || `接口请求失败（${response.status}）`)
-    if (result.code !== 0) throw new Error(result.message || '服务处理失败')
+    if (!response.ok || result.code !== 0) {
+      const error = new Error(result.message || '接口请求失败')
+      error.code = result.code
+      error.status = response.status
+      throw error
+    }
     return result.data
   } catch (error) {
-    if (error.name === 'AbortError') throw new Error('请求超时，请稍后重试')
+    if (error.name === 'AbortError') {
+      const timeout = new Error('请求超时，请稍后重试')
+      timeout.name = 'TimeoutError'
+      throw timeout
+    }
     throw error
   } finally { clearTimeout(timer) }
 }
@@ -26,7 +34,7 @@ export const api = {
   billPage: query => request('/bill/page', { query }),
   add: body => request('/bill', { method: 'POST', body }),
   remove: id => request(`/bill/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  deleteFilter: text => request('/ai/chat/delete-filter', { method: 'POST', body: { text } }),
+  deleteFilter: (text, context = {}) => request('/ai/chat/delete-filter', { method: 'POST', body: { text, ...context } }),
   removeConfirmed: ({ id, amount, occurredAt, category, merchant, note, createdAt, timePrecision }) =>
     request(`/bill/${encodeURIComponent(id)}/confirmed`, { method: 'DELETE',
       body: { amount, occurredAt, category, merchant, note, createdAt, timePrecision } }),

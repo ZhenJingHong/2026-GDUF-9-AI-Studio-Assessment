@@ -10,7 +10,11 @@ import java.time.format.ResolverStyle;
 import java.util.List;
 import java.util.Set;
 
-record ChatPlan(Kind kind, String message, BillDraft draft, QuerySpec query, Pending pending) {
+record ChatPlan(Kind kind, String message, BillDraft draft, QuerySpec query, Pending pending, DeleteFilter deletion) {
+    ChatPlan(Kind kind, String message, BillDraft draft, QuerySpec query, Pending pending) {
+        this(kind, message, draft, query, pending, null);
+    }
+
     static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
             .withResolverStyle(ResolverStyle.STRICT);
@@ -23,11 +27,13 @@ record ChatPlan(Kind kind, String message, BillDraft draft, QuerySpec query, Pen
      */
     private static final String REFUSAL = "这个请求超出记账助手的职责范围，我不能执行。可以告诉我一笔真实消费，或者问我某段时间的消费情况。";
 
-    enum Kind { CLARIFY, RECORD, QUERY, RECORD_THEN_QUERY, REFUSE, UNSUPPORTED }
+    enum Kind { DELETE, CLARIFY, RECORD, QUERY, RECORD_THEN_QUERY, REFUSE, UNSUPPORTED }
     enum Source { TEXT, RECEIPT }
     record Turn(String role, String content) {}
     record Pending(Source source, BillDraft draft, QuerySpec query) {}
-    record Request(String text, List<Turn> history, Pending pending) {}
+    record Request(String text, List<Turn> history, Pending pending, DeleteFilter.Context deleteContext) {
+        Request(String text, List<Turn> history, Pending pending) { this(text, history, pending, null); }
+    }
 
     static BillDraft clean(BillDraft draft) {
         if (draft == null) return null;
@@ -59,6 +65,17 @@ record ChatPlan(Kind kind, String message, BillDraft draft, QuerySpec query, Pen
         if (plan.kind == Kind.UNSUPPORTED) {
             return new ChatPlan(Kind.UNSUPPORTED, message == null ? "可以试着告诉我一笔实际消费，或查询已有账单。" : message,
                     null, null, pending);
+        }
+        if (plan.kind == Kind.DELETE || (plan.kind == Kind.CLARIFY && plan.deletion != null)) {
+            DeleteFilter filter = DeleteFilter.clean(plan.deletion);
+            if (!filter.deleteRequested()) {
+                return new ChatPlan(Kind.CLARIFY, "请明确要对账单执行什么操作。", null, null, pending);
+            }
+            return new ChatPlan(filter.hasTarget() ? Kind.DELETE : Kind.CLARIFY,
+                    filter.hasTarget() ? null : "请告诉我账单编号、金额或日期。", null, null, null, filter);
+        }
+        if (plan.kind == Kind.CLARIFY && plan.draft == null && plan.query == null && plan.pending == null && pending == null) {
+            return new ChatPlan(Kind.CLARIFY, message == null ? "想查看、修改还是删除这笔账单？" : message, null, null, null);
         }
         QuerySpec query = cleanQuery(plan.query);
         if (query == null && pending != null) query = pending.query();
