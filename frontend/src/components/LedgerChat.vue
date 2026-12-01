@@ -5,7 +5,7 @@ import { api } from '../api'
 import { screenBoundary } from '../boundary'
 import { demoPlan } from '../chatDemo'
 import { resolveBillChange } from '../billChange'
-import { billSnapshotMatches, isDeleteRequest, matchBillsForDeletion } from '../billDeletion'
+import { billSnapshotMatches, isDeleteRequest, isBareDeleteRequest, matchBillsForDeletion } from '../billDeletion'
 import { confirmation, cancellation, rejection, switchingTask, explicitBillId, mergeDeletionFilter } from '../deleteConversation.js'
 import { displayBillTime, normalizeTime, shanghaiTime } from '../billTime'
 
@@ -17,10 +17,14 @@ const key = 'pocket-conversations-v1'
 let stored
 try { stored = JSON.parse(localStorage.getItem(key)) } catch { stored = null }
 const conversations = ref(Array.isArray(stored?.conversations) ? stored.conversations : [])
-// 删除授权只保存在内存；刷新后不能让旧解析任务锁住输入或恢复旧确认。
+// 刷新后没有正在执行的解析；旧普通请求只可手动重试，删除任务不能恢复授权。
 for (const session of conversations.value) {
-  if (session.action?.stage === 'parse' && session.action.request?.deleteContext) {
+  if (session.action?.stage === 'parse') {
+    session.retryableParse = session.action
     session.action = null
+  }
+  if (session.retryableParse?.request?.deleteContext) {
+    session.retryableParse = null
     session.error = ''
   }
 }
@@ -29,6 +33,10 @@ const storageError = ref('')
 const jobs = reactive(new Set())
 const historyOpen = ref(false)
 const deletions = reactive(new Map())
+// 只记住本次会话正在追问编号，不把这项追问当作删除授权。
+const awaitingBillIds = new Set()
+// 仅记住本会话刚由用户明确给出的编号，供紧接着的一轮选择操作。
+const mentionedBillIds = new Map()
 let deletionRevision = 0
 const deletion = computed(() => deletions.get(current.value?.id))
 const input = ref(null)
@@ -58,6 +66,8 @@ function select(id) {
 
 function deleteChat(session) {
   deletions.delete(session.id)
+  awaitingBillIds.delete(session.id)
+  mentionedBillIds.delete(session.id)
   conversations.value = conversations.value.filter(item => item.id !== session.id)
   if (current.value) return
   if (visibleHistory.value.length) select(visibleHistory.value[0].id)
@@ -207,7 +217,9 @@ async function readDeletion(session, state, text = '') {
 function cancelDeletion(session = current.value) {
   if (deletions.get(session.id)?.phase === 'SUBMITTING') return
   deletions.delete(session.id)
+  mentionedBillIds.delete(session.id)
   if (session.action?.stage === 'parse' && session.action.request.deleteContext) session.action = null
+  if (session.retryableParse?.request.deleteContext) session.retryableParse = null
   session.error = ''
   addMessage(session, 'assistant', '已取消删除。')
 }
@@ -296,14 +308,6 @@ async function runAction(session) {
       plan = session.mode === 'demo' ? demoPlan(request, props.categories, month) : await api.chat(apiRequest)
     } catch (error) {
       if (session.action !== action || !conversations.value.includes(session)) return
-      if (request.deleteContext && activeDeletion(session, action.revision)) {
-        // 只结束失败的解析，保留删除条件，让下一条补充替换原请求。
-        session.action = null
-        waitingDeletion(session, deletions.get(session.id).filter)
-        session.error = error.message || '删除条件解析失败'
-        addMessage(session, 'assistant', '这次未能解析删除条件，尚未执行删除。请直接补充账单编号、金额或日期，例如“编号161”或“昨天25元那笔”；也可以输入“取消删除”。')
-        return
-      }
       throw error
     }
     if (session.action !== action || !conversations.value.includes(session)) return
@@ -365,6 +369,21 @@ async function run(session, task) {
     await task()
   } catch (error) {
     session.error = error.message || '处理失败，请重试'
+    if (session.action?.stage === 'parse') {
+      const action = session.action
+      session.action = null
+      // 失败请求仅供用户选择重试，不再占用正在处理的位置。
+      session.retryableParse = action
+      if (action.request.deleteContext) {
+        if (activeDeletion(session, action.revision)) {
+          const state = waitingDeletion(session, deletions.get(session.id).filter)
+          session.retryableParse = { ...action, revision: state.revision }
+          addMessage(session, 'assistant', '这次未能解析删除条件，尚未执行删除。请直接补充账单编号、金额或日期，例如“编号161”或“昨天25元那笔”；也可以输入“取消删除”。')
+        } else session.retryableParse = null
+      } else {
+        addMessage(session, 'assistant', '这次未能理解你的消息，尚未执行操作。你可以继续输入、取消本次解析，或选择重试。')
+      }
+    }
   } finally {
     jobs.delete(session.id)
     persist()
@@ -376,12 +395,22 @@ function submit() {
   const text = session.input.trim()
   if (!text || session.action || jobs.has(session.id)) return
   session.input = ''
+  const mentionedId = mentionedBillIds.get(session.id)
+  mentionedBillIds.delete(session.id)
+  if (session.retryableParse && cancellation(text)) {
+    addMessage(session, 'user', text)
+    cancelParsing()
+    return
+  }
+  session.retryableParse = null
+  session.error = ''
   const refused = screenBoundary(text)
   if (refused) {
     addMessage(session, 'user', text)
     addMessage(session, 'assistant', refused.reply, 'REFUSE')
     return
   }
+  const askedBillId = awaitingBillIds.delete(session.id)
   const state = deletions.get(session.id)
   if (state) {
     if (cancellation(text)) {
@@ -393,6 +422,14 @@ function submit() {
       waitingDeletion(session, {})
       addMessage(session, 'user', text)
       addMessage(session, 'assistant', '请重新告诉我账单编号、金额或日期。')
+      return
+    }
+    if (isBareDeleteRequest(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', state.phase === 'AWAITING_CONFIRM'
+        ? '请核对上方账单，点击“确认删除”或回复“确认删除”后再删除。'
+        : state.phase === 'SELECTING' ? '请先从候选账单中选择一笔，再确认删除。'
+          : '请补充账单的金额、日期、类别、商户或编号。')
       return
     }
     if (confirmation(text)) {
@@ -425,10 +462,28 @@ function submit() {
       addMessage(session, 'assistant', '请单独说明要删除，还是记账、查询或修改。')
       return
     }
-    const mention = explicitBillId(text)
+    const mention = explicitBillId(text, askedBillId)
     if ((mention.id || mention.error) && !isDeleteRequest(text) && !switchingTask(text)) {
+      // 重新指定目标时先失效旧引用，编号错误时也不能误改之前的账单。
+      session.billReference = []
+      if (mention.error) awaitingBillIds.add(session.id)
       addMessage(session, 'user', text)
-      addMessage(session, 'assistant', mention.error || '想查看、修改还是删除这笔账单？')
+      if (!mention.error) {
+        const checked = mergeDeletionFilter(text, {}, null, askedBillId, session.mode === 'demo')
+        if (checked.error) {
+          addMessage(session, 'assistant', checked.error)
+          return
+        }
+        mentionedBillIds.set(session.id, mention.id)
+        // 用户刚明确指定的单笔目标同时供修改和删除使用，覆盖旧查询结果。
+        session.billReference = [mention.id]
+      }
+      addMessage(session, 'assistant', mention.error || `账单 #${mention.id}，你想查看、修改还是删除？`)
+      return
+    }
+    if (!session.pending && /^\d+$/.test(text)) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', `你说的“${text}”是消费金额还是账单编号？如果是账单，请说明想查看、修改还是删除。`)
       return
     }
     if (/改|更正|记错|不是/.test(text) && !session.pending) {
@@ -443,7 +498,21 @@ function submit() {
       addMessage(session, 'assistant', '请先完成或取消当前记账，再开始删除。')
       return
     }
-    waitingDeletion(session, { deleteRequested: true, useReference: false })
+    const targetId = isBareDeleteRequest(text) ? mentionedId : null
+    const next = waitingDeletion(session, { deleteRequested: true, useReference: false,
+      ...(targetId ? { billId: targetId } : {}) })
+    if (isBareDeleteRequest(text)) {
+      addMessage(session, 'user', text)
+      if (targetId) run(session, () => prepareDeletion(session, text, {}, next.revision))
+      else addMessage(session, 'assistant', '请补充账单的金额、日期、类别、商户或编号。')
+      return
+    }
+    const mention = explicitBillId(text)
+    if (mention.error) {
+      addMessage(session, 'user', text)
+      addMessage(session, 'assistant', mention.error)
+      return
+    }
   }
   const active = deletions.get(session.id)
   const chatMessages = session.messages.filter(message => message.kind !== 'ADVICE')
@@ -463,7 +532,36 @@ function submit() {
 
 function retry() {
   const session = current.value
+  if (jobs.has(session.id)) return
+  if (!session.action && session.retryableParse) {
+    const action = session.retryableParse
+    session.retryableParse = null
+    if (action.request.deleteContext && !activeDeletion(session, action.revision)) return
+    session.action = action
+  }
+  if (!session.action) return
   run(session, () => runAction(session))
+}
+
+function cancelParsing() {
+  const session = current.value
+  if (jobs.has(session.id) || session.action || !session.retryableParse) return
+  if (session.retryableParse.request.deleteContext) cancelDeletion(session)
+  else {
+    session.retryableParse = null
+    session.error = ''
+    addMessage(session, 'assistant', '已取消本次解析。')
+  }
+  persist()
+}
+
+function cancelPending() {
+  const session = current.value
+  if (jobs.has(session.id) || session.action) return
+  session.pending = null
+  session.retryableParse = null
+  session.error = ''
+  persist()
 }
 
 function confirmReceipt() {
@@ -561,9 +659,12 @@ async function upload(event) {
       </section>
       <p v-if="current.error || storageError" class="budget-error" role="alert">{{ current.error || storageError }}</p>
       <p v-if="jobs.has(current.id)" role="status">正在处理…</p>
-      <button v-else-if="current.action" class="secondary" type="button" @click="retry">
-        {{ { parse: '重试解析', save: '重试入账', query: '重试查询' }[current.action.stage] }}
-      </button>
+      <div v-else-if="current.action || current.retryableParse" class="chat-actions">
+        <button class="secondary" type="button" @click="retry">
+          {{ current.action ? { parse: '重试解析', save: '重试入账', query: '重试查询' }[current.action.stage] : '重试解析' }}
+        </button>
+        <button v-if="current.retryableParse" class="secondary" type="button" @click="cancelParsing">取消本次解析</button>
+      </div>
       <form @submit.prevent="submit">
         <div class="ai-input">
           <input ref="input" v-model="current.input" maxlength="4000"
@@ -578,7 +679,7 @@ async function upload(event) {
               :disabled="jobs.has(current.id) || !!current.action || !!current.pending || !!deletion" @change="upload">
           </label>
           <button v-if="current.pending && !current.action" class="text-button" type="button"
-            :disabled="jobs.has(current.id)" @click="current.pending = null">取消待办</button>
+            :disabled="jobs.has(current.id)" @click="cancelPending">取消待办</button>
         </div>
       </form>
     </div>

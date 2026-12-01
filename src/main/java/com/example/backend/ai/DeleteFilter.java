@@ -48,6 +48,11 @@ record DeleteFilter(Boolean deleteRequested, String billId, BigDecimal amount, S
     static DeleteFilter validate(DeleteFilter filter, String text, Context context) {
         DeleteFilter result = clean(filter);
         String explicit = explicitId(text);
+        // 只有程序已持有删除任务时，裸数字才可作为补充的编号。
+        if (explicit == null && context != null && context.filter().deleteRequested()
+                && text.strip().matches("[0-9]+")) {
+            explicit = text.strip();
+        }
         String previous = context == null ? null : context.filter().billId();
         if (result.billId != null && !result.billId.equals(explicit) && !result.billId.equals(previous)) {
             throw new IllegalArgumentException("模型编号缺少用户依据");

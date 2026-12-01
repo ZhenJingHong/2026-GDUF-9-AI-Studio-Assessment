@@ -253,9 +253,11 @@ public class AiClient {
                 同时记账和查账用 RECORD_THEN_QUERY，含完整草稿和查询。查账日期不能当作消费日期。
                 缺信息用 CLARIFY，保留已知草稿和查询条件。补齐待办后仍要完成待办包含的全部操作。
                 deleteContext 是程序当前删除任务，只用于补条件，不代表授权。
+                没有 pending 和 deleteContext 时，用户仅输入纯数字必须追问这是消费金额还是账单编号，不得猜测操作或生成 deletion/draft。
                 明确要求删除单笔或在已有删除任务中补条件时，仅生成 deletion，draft/query/pending 为 null。
                 deletion 字段 deleteRequested、billId（字符串）、amount、start、end、time、category、merchant、useReference。
-                billId 只能来自用户明确编号或 deleteContext 已有编号，195元是金额，不能猜成编号。
+                billId 只能来自用户明确编号、已有删除任务中补充的纯数字编号或 deleteContext 已有编号，195元是金额，不能猜成编号。
+                删除任务中的纯数字只补充目标，不代表确认删除；有记账 pending 时按待补字段理解数字，不得转成删除。
                 明确删除但缺条件返回 CLARIFY + deletion.deleteRequested=true，有条件返回 DELETE。
                 没有删除任务，仅提编号时返回 CLARIFY，deletion/draft/query/pending 为 null，问想查看、修改还是删除。
                 纠正条件覆盖旧值，保留未改条件。不补默认日期、不编账单。刚才那笔用 useReference=true。

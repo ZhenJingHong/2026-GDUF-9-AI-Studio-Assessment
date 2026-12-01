@@ -1,5 +1,9 @@
 import { shanghaiTime } from './billTime.js'
-import { explicitBillId } from './deleteConversation.js'
+import { explicitBillId, normalizeReply } from './deleteConversation.js'
+
+export function isBareDeleteRequest(text) {
+  return ['删', '删除', '删掉', '删了'].includes(normalizeReply(text))
+}
 
 export function isDeleteRequest(text) {
   return /删除|删掉|删了|(?:把|将|帮我|请|想)\s*删|^删|(?:那笔|这笔|账单).{0,12}删|取消.{0,4}(?:那笔|这笔|刚才)/.test(text)

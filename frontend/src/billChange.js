@@ -1,4 +1,4 @@
-import { shanghaiTime } from './billTime'
+import { shanghaiTime } from './billTime.js'
 
 // An amount describing the old bill must match an individual bill, never a sum.
 export function resolveBillChange(rows, session, text, now = Date.now()) {

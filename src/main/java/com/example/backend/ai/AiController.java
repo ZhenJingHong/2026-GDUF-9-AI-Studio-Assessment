@@ -61,6 +61,26 @@ public class AiController {
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(ApiResponse.fail(40001, e.getMessage()));
         }
+        // 裸数字不交给模型猜操作：无任务先追问，有删除任务只补编号。
+        if (pending == null && request.text().strip().matches("[0-9]+")) {
+            if (context == null || !context.filter().deleteRequested()) {
+                return ResponseEntity.ok(ApiResponse.ok(new ChatPlan(ChatPlan.Kind.CLARIFY,
+                        "你说的“" + request.text().strip() + "”是消费金额还是账单编号？如果是账单，请说明想查看、修改还是删除。",
+                        null, null, null)));
+            }
+            DeleteFilter previous = context.filter();
+            try {
+                DeleteFilter filter = DeleteFilter.validate(new DeleteFilter(true, request.text().strip(),
+                        previous.amount(), previous.start(), previous.end(), previous.time(), previous.category(),
+                        previous.merchant(), false), request.text(), context);
+                return ResponseEntity.ok(ApiResponse.ok(new ChatPlan(ChatPlan.Kind.DELETE, null,
+                        null, null, null, filter)));
+            } catch (IllegalArgumentException e) {
+                return ResponseEntity.ok(ApiResponse.ok(new ChatPlan(ChatPlan.Kind.CLARIFY,
+                        "请提供有效的单个账单编号。", null, null, null,
+                        new DeleteFilter(true, null, null, null, null, null, null, null, false))));
+            }
+        }
         if (context == null && pending == null && !request.text().matches("(?s).*(删除|删掉|删了|删|查看|查询|改|更正).*")
                 && request.text().matches("(?s).*(#|编号|号账单|这个账单).*")) {
             return ResponseEntity.ok(ApiResponse.ok(new ChatPlan(ChatPlan.Kind.CLARIFY,
