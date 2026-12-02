@@ -258,24 +258,94 @@ public class AiClient {
         return JSON_MAPPER.readValue(raw, ChatPlan.class);
     }
 
-    DeleteBillFilter planBillDeletion(String text) {
+
+    /**
+     * 根据用户输入和真实账单上下文，识别删除目标。
+     * AI 只负责识别，不执行删除。
+     */
+    DeleteBillFilter planBillDeletion(String text, List<BillContextItem> billContext) {
         LocalDate today = LocalDate.now(ChatPlan.SHANGHAI);
+
+        // 限制上下文数量，并过滤无效账单
+        List<BillContextItem> context = billContext == null
+                ? List.of()
+                : billContext.stream()
+                .filter(item -> item != null && item.id() != null)
+                .limit(20)
+                .toList();
+
+        String contextJson = JSON_MAPPER.writeValueAsString(context);
+
         String prompt = """
-                只提取用户明确要求删除单笔账单的筛选条件，不执行删除。
+                你是个人记账应用的账单删除目标识别器。
+                你的任务是识别用户明确要求删除的单笔账单，不执行删除。
+
                 上海日期：今天 %s，昨天 %s，前天 %s。
-                返回 JSON {deleteRequested,amount,start,end,time,category,merchant,useReference}。
-                询问删除方法、假设、否定、取消删除、修改金额或明确要求批量删除时，deleteRequested 为 false。
-                amount 是原单笔金额（数字，元）。start/end 为含首尾的 yyyy-MM-dd，同一天填相同日期。
-                time 为明确的消费时刻 HH:mm；泛指早上、晚上时留 null，日期已知则仍填写日期。
-                category 仅可为餐饮、交通、购物、娱乐、居住、医疗、教育、其他。
-                merchant 为用户明确提到的店名。“刚才那笔”“这笔”等引用上文时 useReference 为 true。
-                没有提供的筛选条件留 null。禁止补默认日期、猜测金额、把合计理解为单笔，也不要推断账单编号。
-                """.formatted(today, today.minusDays(1), today.minusDays(2));
+
+                用户提供的账单上下文是一个 JSON 数组。
+                数组中的每一项都是真实账单，id 是真实数据库 ID。
+                数组顺序代表从最近提及到较早提及。
+
+                用户输入和账单上下文：
+                %s
+
+                返回 JSON，字段如下：
+                {
+                  "deleteRequested": false,
+                  "amount": null,
+                  "start": null,
+                  "end": null,
+                  "time": null,
+                  "category": null,
+                  "merchant": null,
+                  "useReference": false,
+                  "targetBillId": null
+                }
+
+                识别规则：
+                1. 只有用户明确要求删除单笔账单时，deleteRequested 才为 true。
+                2. 询问删除方法、假设、否定、取消删除、修改金额或要求批量删除时，deleteRequested 为 false。
+                3. 用户说“第一笔”“第二笔”“最后一笔”“倒数第二笔”，按照账单上下文数组的位置定位。
+                4. 用户说“上一笔”“刚才那笔”“这笔”等指代时，结合上下文判断目标。
+                5. 能明确定位到上下文中的账单时，将该账单真实 id 填入 targetBillId，并将 useReference 设为 true。
+                6. 如果上下文为空、序号超出范围或指代不明确，targetBillId 必须为 null，不得猜测。
+                7. 用户明确提供金额、日期、时间、分类或商户时，提取到对应字段。
+                8. amount 是原单笔金额，单位元；start 和 end 是 yyyy-MM-dd，包含首尾。
+                9. time 是明确的消费时刻 HH:mm。没有明确时刻时填 null。
+                10. category 仅可为餐饮、交通、购物、娱乐、居住、医疗、教育、其他。
+                11. 没有提供的筛选条件填 null。
+                12. targetBillId 只能取自账单上下文中的 id，禁止编造或推断账单编号。
+                13. 不要把合计金额理解为单笔金额，不要补充用户没有提供的日期。
+                14. 只输出 JSON，不要输出解释或 Markdown。
+                """.formatted(today, today.minusDays(1), today.minusDays(2), contextJson);
+
         return JSON_MAPPER.readValue(request(prompt, text, true), DeleteBillFilter.class);
     }
 
-    record DeleteBillFilter(boolean deleteRequested, java.math.BigDecimal amount, String start,
-                            String end, String time, String category, String merchant, boolean useReference) {}
+    /**
+     * 账单上下文项。
+     * id 必须来自数据库，其他字段用于帮助 AI 识别账单。
+     */
+    record BillContextItem(
+            Long id,
+            java.math.BigDecimal amount,
+            String category,
+            String merchant,
+            String occurredAt,
+            String note
+    ) {}
+
+    record DeleteBillFilter(
+            boolean deleteRequested,
+            java.math.BigDecimal amount,
+            String start,
+            String end,
+            String time,
+            String category,
+            String merchant,
+            boolean useReference,
+            Long targetBillId
+    ) {}
 
     /** 纯文本请求的便捷方法 */
     private String request(String systemPrompt, String userPrompt, boolean jsonMode) {
