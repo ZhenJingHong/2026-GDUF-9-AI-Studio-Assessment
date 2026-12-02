@@ -32,6 +32,8 @@ const selected = ref(stored?.selected || {})
 const storageError = ref('')
 const jobs = reactive(new Set())
 const historyOpen = ref(false)
+const chatDeleteDialog = ref(null)
+const chatToDelete = ref(null)
 const deletions = reactive(new Map())
 // 只记住本次会话正在追问编号，不把这项追问当作删除授权。
 const awaitingBillIds = new Set()
@@ -64,6 +66,20 @@ function select(id) {
   historyOpen.value = false
 }
 
+function askToDeleteChat(session) {
+  if (jobs.has(session.id) || !chatDeleteDialog.value || chatDeleteDialog.value.open) return
+  chatToDelete.value = session
+  chatDeleteDialog.value.showModal()
+}
+
+function confirmChatDelete() {
+  const session = chatToDelete.value
+  if (!session || session.mode !== props.mode || jobs.has(session.id)) return
+  chatDeleteDialog.value.close()
+  deleteChat(session)
+  focus()
+}
+
 function deleteChat(session) {
   deletions.delete(session.id)
   awaitingBillIds.delete(session.id)
@@ -75,6 +91,7 @@ function deleteChat(session) {
 }
 
 watch(() => props.mode, () => {
+  if (chatDeleteDialog.value?.open) chatDeleteDialog.value.close()
   if (current.value) return
   if (visibleHistory.value.length) select(visibleHistory.value[0].id)
   else newChat()
@@ -606,7 +623,7 @@ async function upload(event) {
           <button class="chat-select" :aria-current="session.id === current.id ? 'true' : undefined"
             @click="select(session.id)">{{ session.messages[0]?.content || '新会话' }}</button>
           <button class="icon" type="button" aria-label="删除会话" :disabled="jobs.has(session.id)"
-            @click="deleteChat(session)"><Trash2 :size="15"/></button>
+            @click="askToDeleteChat(session)"><Trash2 :size="15"/></button>
         </div>
       </div>
     </aside>
@@ -683,5 +700,14 @@ async function upload(event) {
         </div>
       </form>
     </div>
+    <dialog ref="chatDeleteDialog" class="dialog chat-delete-dialog" role="alertdialog"
+      aria-labelledby="chat-delete-title" aria-describedby="chat-delete-description" @close="chatToDelete = null">
+      <h2 id="chat-delete-title">删除这段对话？</h2>
+      <p id="chat-delete-description">这段聊天记录删除后无法恢复，已入账的账单会保留。</p>
+      <div class="dialog-actions">
+        <button class="secondary" type="button" autofocus @click="chatDeleteDialog.close()">取消</button>
+        <button class="danger" type="button" @click="confirmChatDelete">确认删除对话</button>
+      </div>
+    </dialog>
   </section>
 </template>

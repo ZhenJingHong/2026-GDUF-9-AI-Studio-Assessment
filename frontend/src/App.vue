@@ -17,13 +17,14 @@ const currentMonth = localDate().slice(0,7)
 const month = ref(currentMonth), page = ref('总览'), mode = ref(localStorage.getItem('pocket-mode-v2') === 'demo' ? 'demo' : 'live'), mobile = ref(false)
 const bills = ref([]), stats = ref(null), trend = ref(null), loading = ref(false), busy = ref(false), error = ref(''), toast = ref('')
 const advice = ref(''), adviceStatus = ref(''), adviceLoading = ref(false)
-const adviceStale = ref(false), advicePrompt = ref(''), adviceAutoPending = ref(true)
+const adviceNotice = ref(''), adviceAutoPending = ref(true)
 const emptyAdviceMessage = '暂无消费记录，无法生成建议。'
 const keyword = ref(''), category = ref(''), pendingDelete = ref(null)
 const BILL_PAGE_SIZE = 10
 const billPage = ref(1), table = ref(null), tableLoading = ref(false), tableError = ref('')
 const exporting = ref(false)
-let tableVersion = 0
+const dailyRows = ref(null), dailyLoading = ref(false), dailyError = ref('')
+let tableVersion = 0, dailyVersion = 0
 const manual = ref(null)
 function openManual() { manual.value = { mode:mode.value, month:month.value } }
 function manualRecorded(source, change) { notify('这笔消费，记好啦'); recorded(source, change) }
@@ -78,8 +79,7 @@ function recorded(source, change) {
   if (mode.value !== source) return
   if (change?.month === month.value) {
     adviceAutoPending.value = false
-    adviceStale.value = Boolean(advice.value)
-    advicePrompt.value = change.type === 'added' ? '有新账单录入，是否重新生成？' : '账单有变动，是否重新生成？'
+    adviceNotice.value = change.type === 'added' ? '有新账单录入，可重新生成建议。' : '账单已变动，可重新生成建议。'
   }
   return load()
 }
@@ -93,7 +93,6 @@ function sixMonthsThrough(endingMonth) {
 async function generateAdvice() {
   if (loading.value || adviceLoading.value) return
   adviceAutoPending.value = false
-  advicePrompt.value = ''
   adviceStatus.value = ''
   if (noAdviceBills.value) return
   const version = loadVersion
@@ -116,7 +115,7 @@ async function generateAdvice() {
     }
     if (version !== loadVersion) return
     advice.value = result?.trim() || ''
-    adviceStale.value = false
+    adviceNotice.value = ''
     if (!result) adviceStatus.value = emptyAdviceMessage
   } catch {
     if (version === loadVersion) adviceStatus.value = '暂无建议。请确认新版后端和 DeepSeek 已就绪，再试一次。'
@@ -159,6 +158,35 @@ function turnBillPage(next) {
   if (mode.value === 'live') loadTable()
 }
 
+async function readAllBills(query) {
+  const bills = new Map()
+  const size = 50
+  for (let pageNumber = 1; ; pageNumber++) {
+    const batch = await api.bills({ ...query, page: pageNumber, size })
+    for (const bill of batch) {
+      if (bills.has(bill.id)) throw new Error('读取时账单有变动，请重试')
+      bills.set(bill.id, bill)
+    }
+    if (batch.length < size) return [...bills.values()]
+  }
+}
+
+async function loadDailyTrend() {
+  const version = ++dailyVersion
+  dailyRows.value = null
+  dailyError.value = ''
+  dailyLoading.value = page.value === '消费分析' && mode.value === 'live'
+  if (!dailyLoading.value) return
+  try {
+    const rows = await readAllBills({ month: month.value })
+    if (version === dailyVersion) dailyRows.value = rows
+  } catch (error) {
+    if (version === dailyVersion) dailyError.value = error.message || '每日支出加载失败'
+  } finally {
+    if (version === dailyVersion) dailyLoading.value = false
+  }
+}
+
 async function load() {
   const version = ++loadVersion
   const selectedMonth = month.value
@@ -167,10 +195,11 @@ async function load() {
   error.value = ''
   stats.value = null
   trend.value = null
-  if (adviceLoading.value && !advicePrompt.value && !advice.value) adviceAutoPending.value = true
+  if (adviceLoading.value && !adviceNotice.value && !advice.value) adviceAutoPending.value = true
   adviceLoading.value = false
   loadBudget()
   const tableRequest = loadTable()
+  loadDailyTrend()
   try {
     const rows = selectedMode === 'demo' ? demoBills() : []
     if (version !== loadVersion) return
@@ -204,14 +233,14 @@ watch(mode, () => {
 watch([month, mode], () => {
   billPage.value = 1
   advice.value = ''
-  adviceStale.value = false
-  advicePrompt.value = ''
+  adviceNotice.value = ''
   adviceStatus.value = ''
   adviceAutoPending.value = true
   load()
 })
 watch(page, (next, previous) => {
   editorMonth.value = ''
+  if (next === '消费分析' || previous === '消费分析') loadDailyTrend()
   if (next === '账单明细' || previous === '账单明细') {
     billPage.value = 1
     loadTable()
@@ -249,7 +278,7 @@ const noAdviceBills = computed(() => !loading.value && !error.value && monthlyCo
 watch(noAdviceBills, empty => {
   if (empty) {
     advice.value = ''
-    adviceStale.value = false
+    adviceNotice.value = ''
   }
 })
 watch([page, loading, error, adviceAutoPending], () => {
@@ -257,11 +286,6 @@ watch([page, loading, error, adviceAutoPending], () => {
   if (noAdviceBills.value) adviceAutoPending.value = false
   else generateAdvice()
 })
-
-function dismissAdvicePrompt() {
-  advicePrompt.value = ''
-  if (!advice.value) adviceStatus.value = '已暂缓生成建议。下次账单变动时会再次提示。'
-}
 
 const totalBudget = computed(() => budgetSnapshot.value?.budgets.find(item => item.category === null))
 const categoryBudgets = computed(() => Object.fromEntries(
@@ -280,11 +304,25 @@ const overviewTrend = computed(() => {
 })
 const overviewTrendLabel = computed(() => overviewTrend.value?.months.map((label, i) =>
   `${label} 支出 ¥${money(overviewTrend.value.totals[i])}`).join('，'))
+const dailyTrend = computed(() => {
+  const rows = mode.value === 'demo' ? monthly.value : dailyRows.value
+  if (!rows) return null
+  const [year, selectedMonth] = month.value.split('-').map(Number)
+  const lastDay = new Date(Date.UTC(year, selectedMonth, 0)).getUTCDate()
+  const cents = Array(lastDay).fill(0)
+  for (const bill of rows) {
+    if (bill.occurredAt?.slice(0, 7) !== month.value) continue
+    const day = Number(bill.occurredAt.slice(8, 10))
+    if (day >= 1 && day <= lastDay) cents[day - 1] += Math.round(Number(bill.amount) * 100)
+  }
+  return { labels: cents.map((_, index) => `${index + 1}日`), totals: cents.map(value => value / 100) }
+})
+const dailyTrendLabel = computed(() => dailyTrend.value?.totals.map((value, index) =>
+  `${month.value}-${String(index + 1).padStart(2, '0')} 支出 ¥${money(value)}`).join('，'))
 const lineOption = computed(() => {
-  let labels, values
-  if (page.value === '总览' && overviewTrend.value) { labels = overviewTrend.value.months; values = overviewTrend.value.totals }
-  else if(page.value==='消费分析' && trend.value) { labels=trend.value.months; values=trend.value.totals }
-  else { const days = new Date(Number(month.value.slice(0,4)),Number(month.value.slice(5)),0).getDate(); labels=Array.from({length:days},(_,i)=>String(i+1)); values=labels.map(d=>monthly.value.filter(b=>Number(b.occurredAt.slice(8,10))===Number(d)).reduce((s,b)=>s+Number(b.amount),0)) }
+  const isOverview = page.value === '总览'
+  const labels = (isOverview ? overviewTrend.value?.months : dailyTrend.value?.labels) ?? []
+  const values = (isOverview ? overviewTrend.value?.totals : dailyTrend.value?.totals) ?? []
   return { tooltip:{trigger:'axis',valueFormatter:v=>`¥${money(v)}`},grid:{left:45,right:18,top:24,bottom:25},xAxis:{type:'category',data:labels,axisLine:{show:false},axisTick:{show:false},axisLabel:{color:'#8b968f',interval:Math.max(0,Math.floor(labels.length/7)-1)}},yAxis:{type:'value',splitLine:{lineStyle:{color:'#edf0eb',type:'dashed'}},axisLabel:{color:'#8b968f'}},series:[{type:'line',smooth:true,data:values,symbol:'none',lineStyle:{color:'#34765b',width:3},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:'#b7d7beaa'},{offset:1,color:'#ffffff00'}]}}}] }
 })
 const pieOption = computed(() => ({tooltip:{trigger:'item',formatter:'{b}: ¥{c} ({d}%)'},color:groups.value.map(x=>colors[categories.indexOf(x.category)]),series:[{type:'pie',radius:['65%','85%'],center:['50%','50%'],label:{show:false},itemStyle:{borderColor:'#fff',borderWidth:5,borderRadius:6},data:groups.value.map(x=>({name:x.category,value:Number(x.total.toFixed(2))}))}]}))
@@ -311,21 +349,7 @@ async function exportCSV() {
   const selection = { month: month.value, category: category.value, keyword: keyword.value.trim() }
   exporting.value = true
   try {
-    let rows = demoFiltered.value
-    if (mode.value === 'live') {
-      rows = []
-      const seen = new Set()
-      const size = 50
-      for (let page = 1; ; page++) {
-        const batch = await api.bills({ ...selection, page, size })
-        for (const bill of batch) {
-          if (seen.has(bill.id)) throw new Error('导出时账单有变动，请重试')
-          seen.add(bill.id)
-          rows.push(bill)
-        }
-        if (batch.length < size) break
-      }
-    }
+    const rows = mode.value === 'live' ? await readAllBills(selection) : demoFiltered.value
     const cell = value => '"' + String(value ?? '').replaceAll('"', '""').replace(/^[=+@-]/, "'$&") + '"'
     const data = [['日期', '分类', '商户', '金额', '备注'], ...rows.map(bill =>
       [bill.occurredAt, bill.category, bill.merchant, bill.amount, bill.note])]
@@ -383,7 +407,13 @@ async function exportCSV() {
                 <template v-if="noAdviceBills">{{ emptyAdviceMessage }}</template>
                 <template v-else-if="adviceLoading">正在生成消费建议…</template>
                 <template v-else-if="loading && !advice">正在读取账单…</template>
-                <template v-else><p v-if="adviceStatus">{{ adviceStatus }}</p><p v-if="adviceStale && advice">账单已变动，以下是上次生成的建议。</p><p v-if="advice">{{ advice }}</p></template>
+                <template v-else><p v-if="adviceStatus">{{ adviceStatus }}</p><p v-if="advice">{{ advice }}</p></template>
+              </div>
+              <div v-if="adviceNotice && !noAdviceBills" class="overview-advice-notice">
+                <span role="status">{{ adviceNotice }}</span>
+                <button class="secondary" type="button" :disabled="loading || adviceLoading" @click="generateAdvice">
+                  {{ adviceLoading ? '正在生成…' : '重新生成' }}
+                </button>
               </div>
             </section>
             <div class="section-bar"><h2>{{page==='账单明细'?'账单记录':'收支概览'}} <span>{{mode==='demo'?'DEMO DATA':'MY LEDGER'}}</span></h2><input class="month" type="month" :value="month" @change="month = $event.target.value || month; $event.target.value = month" aria-label="选择月份"></div>
@@ -408,7 +438,7 @@ async function exportCSV() {
             </div>
             <BudgetForm v-if="editorMonth" :key="mode + editorMonth" :mode="mode" :month="editorMonth"
               :categories="categories" :demo-bills="demoBills" closeable @close="editorMonth=''" @saved="budgetSaved"/>
-            <div v-if="page!=='账单明细'" class="charts-grid"><section class="card trend-card"><div class="card-heading"><div><h2>{{page==='总览'?'近半年消费趋势':page==='消费分析'&&trend?'月度支出趋势':'每日消费趋势'}}</h2><p v-if="page === '总览'">{{ overviewMonths[0] }} 至 {{ month }} · 按月汇总</p><p v-else>给消费一点觉察，让生活多一份从容</p></div><span class="legend"><i></i>支出金额</span></div><template v-if="page === '总览'">
+            <div v-if="page!=='账单明细'" class="charts-grid"><section class="card trend-card"><div class="card-heading"><div><h2>{{page==='总览'?'近半年消费趋势':'每日消费趋势'}}</h2><p v-if="page === '总览'">{{ overviewMonths[0] }} 至 {{ month }} · 按月汇总</p><p v-else>{{ month }} · 按日汇总</p></div><span class="legend"><i></i>支出金额</span></div><template v-if="page === '总览'">
               <div v-if="loading" class="empty" role="status">正在加载半年趋势…</div>
               <div v-else-if="!overviewTrend" class="empty">暂时无法加载半年趋势。<button class="text-button" type="button" @click="load">重试</button></div>
               <template v-else>
@@ -416,10 +446,14 @@ async function exportCSV() {
                 <div v-if="overviewTrend.totals.every(value => value === 0)" class="empty">这六个月还没有消费记录</div>
               </template>
             </template><template v-else>
-              <div v-if="mode === 'live' && !trend" class="empty">{{ loading ? '正在加载趋势…' : '暂时无法加载趋势' }}</div>
-              <template v-else><Chart :option="lineOption"/><div v-if="mode === 'demo' && !monthly.length" class="empty">本月还没有消费记录</div></template>
-            </template></section><section class="card category-card"><div class="card-heading"><h2>钱都花在哪儿</h2><SlidersHorizontal :size="17"/></div><div class="pie-wrap"><Chart :option="pieOption"/><div class="pie-label"><small>支出分布</small><strong>{{groups.length}}<small> 类</small></strong></div></div><div class="category-legend"><div v-for="g in (page==='消费分析' ? groups : groups.slice(0,4))" :key="g.category"><i :style="{background:colors[categories.indexOf(g.category)]}"></i><span>{{g.category}}
-              <small v-if="page==='消费分析' && budgetStatus[categoryBudgets[g.category]?.status]"
+              <div v-if="loading || dailyLoading" class="empty" role="status">正在加载每日支出…</div>
+              <div v-else-if="dailyError" class="empty" role="alert">暂时无法加载每日支出。<button class="text-button" type="button" @click="loadDailyTrend">重试</button></div>
+              <template v-else-if="dailyTrend">
+                <Chart :option="lineOption" :aria-label="dailyTrendLabel"/>
+                <div v-if="dailyTrend.totals.every(value => value === 0)" class="empty">本月还没有消费记录</div>
+              </template>
+            </template></section><section class="card category-card"><div class="card-heading"><h2>钱都花在哪儿</h2><SlidersHorizontal :size="17"/></div><div class="pie-wrap"><Chart :option="pieOption"/><div class="pie-label"><small>支出分布</small><strong>{{groups.length}}<small> 类</small></strong></div></div><div class="category-legend"><div v-for="g in groups" :key="g.category"><i :style="{background:colors[categories.indexOf(g.category)]}"></i><span>{{g.category}}
+              <small v-if="budgetStatus[categoryBudgets[g.category]?.status]"
                 class="budget-tag" :class="categoryBudgets[g.category].status">{{budgetStatus[categoryBudgets[g.category].status]}}</small>
               </span><b>{{money(g.total)}}</b></div></div><p v-if="!groups.length" class="empty">记下第一笔，开始了解自己</p></section></div>
             <section class="card bills-card"><div class="card-heading"><div><h2>{{page==='账单明细'?'全部账单':'最近账单'}} <span class="count">共 {{tableTotal ?? '—'}} 笔</span></h2><p>认真记录，生活中的每一个小日常</p></div><button class="secondary" :disabled="exporting || tableLoading || !tableTotal" @click="exportCSV"><Download :size="15"/>{{exporting ? '正在导出…' : '导出账单'}}</button></div><div class="filters"><label class="search"><Search :size="17"/><input v-model="keyword" placeholder="搜索商户或备注…" aria-label="搜索账单"></label><select v-model="category" aria-label="筛选分类"><option value="">全部分类</option><option v-for="c in categories">{{c}}</option></select><button v-if="keyword||category" class="text-button" @click="keyword='';category=''">清除筛选</button><span class="filter-total">筛选合计 ¥{{tableAmount == null ? '—' : money(tableAmount)}}</span></div><div class="table-scroll"><table><thead><tr><th>消费项目</th><th>分类</th><th>消费时间</th><th>金额</th><th></th></tr></thead><tbody><tr v-for="bill in tableLoading ? [] : displayedBills" :key="bill.id"><td><div class="merchant"><span class="category-icon" :style="{background:colors[categories.indexOf(bill.category)]+'22'}">{{icons[categories.indexOf(bill.category)]||'🧾'}}</span><div><b>{{bill.merchant||bill.category}}</b><small>{{bill.note||'日常消费'}}</small></div></div></td><td><span class="tag">{{bill.category}}</span></td><td class="date">{{displayBillTime(bill)}}</td><td class="amount">− ¥{{money(bill.amount)}}</td><td><button class="delete icon" aria-label="删除账单" @click="pendingDelete=bill.id"><Trash2 :size="15"/></button></td></tr></tbody></table><div v-if="loading || tableLoading" class="empty">正在加载账本…</div><div v-else-if="tableError" class="empty" role="alert">{{tableError}} <button class="text-button" type="button" @click="loadTable">重试</button></div><div v-else-if="!displayedBills.length" class="empty"><ReceiptText :size="28"/><p>{{keyword||category?'没有找到匹配账单':'还没有账单，记录今天的第一笔吧。'}}</p><button class="text-button" @click="openManual()">添加一笔消费</button></div></div><div v-if="page === '账单明细' && tableTotal > BILL_PAGE_SIZE" class="bill-pagination" role="navigation" aria-label="账单分页"><button class="secondary" type="button" :disabled="tableLoading || billPage <= 1" @click="turnBillPage(billPage - 1)">上一页</button><span aria-live="polite">第 {{billPage}} / {{lastBillPage}} 页</span><button class="secondary" type="button" :disabled="tableLoading || billPage >= lastBillPage" @click="turnBillPage(billPage + 1)">下一页</button></div><button v-if="page!=='账单明细'&&tableTotal>5" class="table-footer" @click="page='账单明细'">查看全部账单 <ChevronRight :size="14"/></button></section>
@@ -430,15 +464,6 @@ async function exportCSV() {
     </main>
     <ManualBill v-if="manual" :mode="manual.mode" :month="manual.month" :categories="categories" :save-demo="saveDemo" @close="manual=null" @recorded="manualRecorded"/>
     <div v-if="pendingDelete!==null" class="overlay"><section class="dialog compact" role="alertdialog" aria-modal="true"><h2>删除这笔账单？</h2><p>删除后无法恢复，请确认这笔记录不再需要。</p><div class="dialog-actions"><button class="secondary" :disabled="busy" @click="pendingDelete=null">取消</button><button class="danger" :disabled="busy" @click="remove">{{busy?'删除中…':'确认删除'}}</button></div></section></div>
-    <div v-if="advicePrompt" class="overlay">
-      <section class="dialog compact" role="alertdialog" aria-modal="true" aria-labelledby="advice-prompt-title" @keydown.esc="dismissAdvicePrompt">
-        <h2 id="advice-prompt-title">{{ advicePrompt }}</h2>
-        <div class="dialog-actions">
-          <button class="secondary" type="button" @click="dismissAdvicePrompt">暂不生成</button>
-          <button class="primary" type="button" :disabled="loading" @click="page = '总览'; generateAdvice()">重新生成</button>
-        </div>
-      </section>
-    </div>
     <div v-if="toast" class="toast" role="status">{{toast}}</div>
   </div>
 </template>
