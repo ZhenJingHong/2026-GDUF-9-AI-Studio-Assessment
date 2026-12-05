@@ -176,6 +176,8 @@ docker ps
 如果前端页面不是连接后端模式，记得手动切换。
 
 ### 导入示例数据
+powershell -ExecutionPolicy Bypass -File .\docs\import-sample.ps1
+如果不可以
 容器启动后，在项目根目录执行：
 .\docs\import-sample.ps1
 如果被策略拦截，手动放开权限
