@@ -110,7 +110,7 @@ ai.model=deepseek-flash
 
 ## Docker 部署
 
-一条命令构建并启动（前端已打包进镜像，不需要单独启 Node）：
+### 构建并启动
 
 ```powershell
 docker compose up --build -d
@@ -119,13 +119,71 @@ docker compose up --build -d
 或手动：
 
 ```powershell
-docker build -t gduf-bill .
-docker run -p 8080:8080 -e AI_API_KEY=sk-你的key -v ${PWD}/data:/app/data gduf-bill
+docker build -t backend-app .
+docker run -p 8080:8080 -e AI_API_KEY=sk-你的key -v ${PWD}/data:/app/data backend-app
 ```
 
-容器内应用监听 8080，浏览器访问 <http://127.0.0.1:8080>。`./data` 目录挂载到容器 `/app/data`，**容器删除后数据仍在宿主机**。
+启动后访问 <http://127.0.0.1:8080>。
 
-> 注意：本地 `mvnw spring-boot:run` 和 Docker 容器不要同时运行，否则会争抢 8080 端口和 H2 文件锁。
+> 注意：镜像内已包含构建好的前端静态资源，**不需要单独启动前端**，直接访问 8080 即可（不是 5173）。
+
+### 传入 API Key
+
+Key 不写入镜像，通过运行参数或 `.env` 传入：
+
+**方式一：命令行**
+
+```powershell
+docker run -p 8080:8080 -e AI_API_KEY=sk-你的key -v ${PWD}/data:/app/data backend-app
+```
+
+**方式二：docker-compose + .env**
+
+在项目根目录新建 `.env`：
+
+```
+AI_API_KEY=sk-你的key
+```
+
+然后 `docker compose up -d`，compose 自动读取。
+
+> `.env` 已在 `.gitignore` 中，不会提交。
+
+### 数据持久化
+
+`./data` 目录挂载到容器 `/app/data`，H2 数据库文件保存在宿主机。**容器删除后数据仍在**。
+
+### 停止与清理
+
+```powershell
+docker compose down          # 停止并删除容器，保留镜像
+docker compose down -v       # 同时删除数据卷（谨慎）
+```
+### 流程如下：
+# 1. 确保 Docker Desktop 在跑
+docker ps
+
+# 2. 进项目目录
+cd C:\Users\ASUS\Desktop\backend
+
+# 3. 起容器（带 key）
+$env:AI_API_KEY="sk-你的key"
+docker compose up -d
+
+# 4. 确认启动了
+docker ps
+
+如果前端页面不是连接后端模式，记得手动切换。
+
+### 导入示例数据
+powershell -ExecutionPolicy Bypass -File .\docs\import-sample.ps1
+如果不可以
+容器启动后，在项目根目录执行：
+.\docs\import-sample.ps1
+如果被策略拦截，手动放开权限
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+再
+.\docs\import-sample.ps1
 
 ## 配置说明
 
@@ -168,8 +226,9 @@ spring.jpa.hibernate.ddl-auto=update
 | Docker 部署 | ✅ 已完成 | 钟嘉和 |
 | Nginx 部署配置 | ✅ 已完成 | 麦苗 |
 | 全局异常处理与参数校验 | ✅ 已完成 | 邱卓成 |
-| 答辩 PPT 与录屏 | 🚧 进行中 | 陈跃龙 |
-| 对诱导性/越界请求的拒绝边界 | ⬜ 未开始 | 未认领 |
+| 上下文识别删除目标 | ✅ 已完成 | 陈跃龙 |
+| 对诱导性/越界请求的拒绝边界 | ✅ 已完成 | 邱卓成 |
+| 答辩 PPT 与录屏 | ✅ 已完成 | 陈跃龙 |
 
 ## 接口一览
 

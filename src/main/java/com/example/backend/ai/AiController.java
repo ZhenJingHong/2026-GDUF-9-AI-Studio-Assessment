@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import com.example.backend.bill.BillRepository;
 
 /**
  * AI 相关接口，统一挂在 /api/ai 前缀下。
@@ -24,10 +25,25 @@ public class AiController {
 
     private final ChatRecords records;
 
-    public AiController(AiClient aiClient, ChatRecords records) {
+    private final BillRepository billRepository;
+
+    /**
+     * 删除条件识别请求：用户文本 + 前端提供的账单上下文。
+     */
+    public record DeleteFilterRequest(
+            String text,
+            List<AiClient.BillContextItem> billContext
+    ) {}
+
+    public AiController(
+            AiClient aiClient,
+            ChatRecords records,
+            BillRepository billRepository) {
         this.aiClient = aiClient;
         this.records = records;
+        this.billRepository = billRepository;
     }
+
     @PostMapping("/advice")
     public ApiResponse<String> advice(@RequestBody Map<String, Object> body) {
         Object raw = body.get("stats");
@@ -100,40 +116,65 @@ public class AiController {
     }
 
     @PostMapping("/chat/delete-filter")
-    public ResponseEntity<ApiResponse<DeleteFilter>> deleteFilter(@RequestBody DeleteFilter.Request body) {
+    public ResponseEntity<ApiResponse<AiClient.DeleteBillFilter>> deleteFilter(
+            @RequestBody DeleteFilterRequest body) {
+
         String text = body.text();
+
         if (text == null || text.isBlank() || text.length() > 4000) {
-            return ResponseEntity.badRequest().body(ApiResponse.fail(40001, "请输入 1 至 4000 字的消息"));
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.fail(40001, "请输入 1 至 4000 字的消息"));
         }
+
+        List<AiClient.BillContextItem> billContext =
+                body.billContext() == null ? List.of() : body.billContext();
+
+        if (billContext.size() > 20) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.fail(40001, "账单上下文最多允许 20 条"));
+        }
+
         try {
-            if (Guardrail.screen(text).isPresent()) {
-                return ResponseEntity.ok(ApiResponse.ok(new DeleteFilter(false, null, null, null, null, null, null, null, false)));
+            AiClient.DeleteBillFilter result =
+                    aiClient.planBillDeletion(text, billContext);
+
+            Long targetBillId = result.targetBillId();
+
+            // AI 未识别出明确目标，不允许自动指定账单
+            boolean validReference = result.deleteRequested()
+                    && result.useReference()
+                    && targetBillId != null
+                    && billContext.stream()
+                    .anyMatch(item -> item != null
+                            && targetBillId.equals(item.id()));
+
+            if (validReference) {
+                validReference = billRepository.existsById(targetBillId);
             }
-            return ResponseEntity.ok(ApiResponse.ok(aiClient.planBillDeletion(
-                    new DeleteFilter.Request(text, cleanHistory(body.history()), DeleteFilter.cleanContext(body.deleteContext())))));
+
+            if ((result.useReference() || targetBillId != null)
+                    && !validReference) {
+                result = new AiClient.DeleteBillFilter(
+                        result.deleteRequested(),
+                        result.amount(),
+                        result.start(),
+                        result.end(),
+                        result.time(),
+                        result.category(),
+                        result.merchant(),
+                        false,
+                        null
+                );
+            }
+
+            return ResponseEntity.ok(ApiResponse.ok(result));
+
         } catch (RuntimeException e) {
-            return ResponseEntity.status(502).body(ApiResponse.fail(50002, "AI 暂时无法识别删除条件"));
+            return ResponseEntity.status(502)
+                    .body(ApiResponse.fail(50002, "AI 暂时无法识别删除条件"));
         }
     }
 
-    private static List<ChatPlan.Turn> cleanHistory(List<ChatPlan.Turn> input) {
-        List<ChatPlan.Turn> history = input == null ? List.of() : input;
-        int start = Math.max(0, history.size() - 18);
-        int userTurns = 0;
-        for (int i = history.size() - 1; i >= start; i--) {
-            ChatPlan.Turn turn = history.get(i);
-            if (turn != null && "user".equals(turn.role()) && ++userTurns == 6) {
-                start = i;
-                break;
-            }
-        }
-        history = history.subList(start, history.size()).stream()
-                .filter(turn -> turn != null && ("assistant".equals(turn.role()) || "user".equals(turn.role()))
-                        && turn.content() != null)
-                .map(turn -> new ChatPlan.Turn(turn.role(), turn.content().substring(0, Math.min(4000, turn.content().length()))))
-                .toList();
-        return history;
-    }
 
     @PostMapping("/chat/records")
     public ResponseEntity<ApiResponse<ChatRecords.Receipt>> record(@RequestBody ChatRecords.Request request) {
@@ -238,5 +279,23 @@ public class AiController {
                         "rule", verdict.rule(),
                         "reply", verdict.reply()))
                 .orElseGet(() -> Map.of("blocked", false, "boundary", "", "rule", "", "reply", "")));
+    }
+
+    private static List<ChatPlan.Turn> cleanHistory(List<ChatPlan.Turn> input) {
+        List<ChatPlan.Turn> history = input == null ? List.of() : input;
+        int start = Math.max(0, history.size() - 18);
+        int userTurns = 0;
+        for (int i = history.size() - 1; i >= start; i--) {
+            ChatPlan.Turn turn = history.get(i);
+            if (turn != null && "user".equals(turn.role()) && ++userTurns == 6) {
+                start = i;
+                break;
+            }
+        }
+        return history.subList(start, history.size()).stream()
+                .filter(turn -> turn != null && ("assistant".equals(turn.role()) || "user".equals(turn.role()))
+                        && turn.content() != null)
+                .map(turn -> new ChatPlan.Turn(turn.role(), turn.content().substring(0, Math.min(4000, turn.content().length()))))
+                .toList();
     }
 }
