@@ -178,8 +178,10 @@ docker ps
 ### 导入示例数据
 容器启动后，在项目根目录执行：
 .\docs\import-sample.ps1
-
-
+如果被策略拦截，手动放开权限
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+再
+.\docs\import-sample.ps1
 
 ## 配置说明
 
