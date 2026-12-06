@@ -21,7 +21,7 @@ const bill = {
   occurredAt: '2026-11-27 12:00:00', createdAt: '2026-11-27 12:01:00', timePrecision: 'EXACT',
 }
 
-function createChat(t, chat, stored, rows = [bill]) {
+function createChat(t, chat, stored, rows = [bill], deleteFilter = parseFailure) {
   const originalStorage = globalThis.localStorage
   const storage = new Map()
   globalThis.localStorage = {
@@ -29,7 +29,7 @@ function createChat(t, chat, stored, rows = [bill]) {
     setItem: (key, value) => storage.set(key, value),
   }
   if (stored) storage.set('pocket-conversations-v1', JSON.stringify(stored))
-  const calls = { chat: [], deleted: [], updated: [], events: [] }
+  const calls = { chat: [], deleteFilter: [], deleted: [], updated: [], events: [] }
   const props = {
     mode: 'live', month: '2026-11', categories: ['餐饮', '交通', '购物', '娱乐', '居住', '医疗', '教育', '其他'],
     money: value => Number(value).toFixed(2), demoBills: () => [],
@@ -39,6 +39,7 @@ function createChat(t, chat, stored, rows = [bill]) {
     ...deletion, ...billDeletion, ...billTime, screenBoundary,
     api: {
       chat: async request => { calls.chat.push(request); return chat(request, calls.chat.length) },
+      deleteFilter: async (text, context) => { calls.deleteFilter.push({ text, context }); return deleteFilter(text, context) },
       bills: async () => rows.map(row => ({ ...row })),
       removeConfirmed: async snapshot => { calls.deleted.push(snapshot) },
       updateAmount: async (id, amount) => { calls.updated.push({ id, amount }) },
@@ -85,6 +86,50 @@ async function renderChat(component) {
   for (const name of ['Plus', 'Trash2', 'Send', 'Upload']) app.component(name, { render: () => vue.h('svg') })
   return renderToString(app)
 }
+
+test('ordinal deletion sends the displayed bill order and requires confirmation of the real id', async t => {
+  const rows = [90, 42, 17, 8].map(id => ({ ...bill, id }))
+  const component = createChat(t, () => ({ kind: 'QUERY', query: {
+    action: 'list', start: '2026-11-27', end: '2026-11-27',
+  } }), undefined, rows, text => ({
+    deleteRequested: true, useReference: true, targetBillId: text.includes('倒数') ? 17 : 42,
+  }))
+  await send(component, '列出11月27号的账单')
+  await send(component, '删除第二笔')
+  const { context } = component.calls.deleteFilter[0]
+  assert.deepEqual(context.map(row => row.id), [90, 42, 17, 8])
+  assert.deepEqual(Object.keys(context[0]), ['id', 'amount', 'category', 'merchant', 'occurredAt', 'note'])
+  assert.equal(component.deletions.get(component.current.value.id).selectedId, '42')
+  await send(component, '倒数第二笔')
+  assert.equal(component.deletions.get(component.current.value.id).selectedId, '17')
+  assert.equal(component.calls.deleted.length, 0)
+  await send(component, '确认删除')
+  assert.deepEqual(component.calls.deleted.map(row => row.id), [17])
+})
+
+test('an AI target inconsistent with the displayed ordinal never reaches confirmation', async t => {
+  const component = createChat(t, parseFailure, undefined, [bill, { ...bill, id: 42 }],
+    () => ({ deleteRequested: true, useReference: true, targetBillId: 161 }))
+  component.current.value.deletionReference = ['161', '42']
+  await send(component, '删第二笔')
+  assert.equal(component.deletions.get(component.current.value.id).phase, 'WAITING_TARGET')
+  await send(component, '确认删除')
+  assert.equal(component.calls.deleted.length, 0)
+})
+
+test('only 20 displayed bills are sent; a truncated list cannot resolve a reverse ordinal', async t => {
+  const rows = Array.from({ length: 21 }, (_, index) => ({ ...bill, id: index + 1 }))
+  const component = createChat(t, parseFailure, undefined, rows,
+    () => ({ deleteRequested: true, useReference: true, targetBillId: 1 }))
+  component.current.value.deletionReference = rows.map(row => String(row.id))
+  await send(component, '删除倒数第二笔')
+  assert.match(component.current.value.messages.at(-1).content, /账单太多/)
+  assert.equal(component.calls.deleteFilter.length, 0)
+  await send(component, '删除上一笔')
+  assert.equal(component.calls.deleteFilter[0].context.length, 20)
+  assert.equal(component.deletions.get(component.current.value.id).selectedId, '1')
+  assert.equal(component.calls.deleted.length, 0)
+})
 
 function parseFailure() {
   const error = new Error('AI 暂时无法解析，请稍后重试')

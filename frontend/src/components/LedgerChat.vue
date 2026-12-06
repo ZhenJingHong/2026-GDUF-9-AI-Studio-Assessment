@@ -5,7 +5,7 @@ import { api } from '../api'
 import { screenBoundary } from '../boundary'
 import { demoPlan } from '../chatDemo'
 import { resolveBillChange } from '../billChange'
-import { billSnapshotMatches, isDeleteRequest, isBareDeleteRequest, matchBillsForDeletion } from '../billDeletion'
+import { billSnapshotMatches, deletionReferencePosition, isDeleteRequest, isBareDeleteRequest, matchBillsForDeletion } from '../billDeletion'
 import { confirmation, cancellation, rejection, switchingTask, explicitBillId, mergeDeletionFilter } from '../deleteConversation.js'
 import { displayBillTime, normalizeTime, shanghaiTime } from '../billTime'
 
@@ -156,6 +156,7 @@ async function queryLedger(session, spec) {
       && (!keyword || !demo || `${bill.merchant || ''}${bill.note || ''}`.includes(keyword))
   })
   session.billReference = selected.map(b => String(b.id))
+  session.deletionReference = spec.action === 'list' ? session.billReference.slice() : []
   if (spec.action === 'list') {
     const lines = selected.map(bill => `#${bill.id} · ${bill.occurredAt.slice(0, 10)} · ${bill.merchant || bill.category} · ¥${props.money(bill.amount)}`)
     return [`${label}，共 ${selected.length} 笔`, ...lines].join('\n')
@@ -182,6 +183,7 @@ async function changeBill(session, text) {
     localStorage.setItem('pocket-bills', JSON.stringify(rows))
   } else await api.updateAmount(bill.id, amount)
   session.billReference = [String(bill.id)]
+  session.deletionReference = session.billReference.slice()
   addMessage(session, 'assistant', `已更正原账单 #${bill.id}：¥${props.money(oldAmount)} → ¥${props.money(amount)}，没有新增账单。`)
   emit('recorded', session.mode, { type: 'updated', month: bill.occurredAt?.slice(0, 7) })
 }
@@ -221,9 +223,53 @@ async function prepareDeletion(session, text, plan, revision) {
     addMessage(session, 'assistant', matched.message)
     return
   }
-  state.matches = matched.matches
-  state.selectedId = matched.matches.length === 1 ? String(matched.matches[0].id) : null
+  showDeletionMatches(state, matched.matches)
+}
+
+function showDeletionMatches(state, matches) {
+  state.matches = matches
+  state.selectedId = matches.length === 1 ? String(matches[0].id) : null
   state.phase = state.selectedId ? 'AWAITING_CONFIRM' : 'SELECTING'
+}
+
+async function prepareReferenceDeletion(session, action, ids) {
+  const { text } = action.request
+  const finish = () => {
+    if (session.action !== action || !activeDeletion(session, action.revision)) return false
+    session.action = null
+    return true
+  }
+  const clarify = (message = '请先让小账列出账单明细，或直接提供账单编号、金额或日期。') => {
+    if (finish()) addMessage(session, 'assistant', message)
+  }
+  const position = deletionReferencePosition(text, ids.length)
+  if (!ids.length || position < 0) return clarify()
+  if (position >= 20 || (ids.length > 20 && /倒数|最后一笔/.test(text))) {
+    return clarify('账单太多，无法用这个序号定位。请缩小查询范围，或直接输入账单编号。')
+  }
+  const rows = session.mode === 'demo' ? props.demoBills() : await allBills()
+  if (session.action !== action || !activeDeletion(session, action.revision)) return
+  const byId = new Map(rows.map(row => [String(row.id), row]))
+  const contextRows = ids.slice(0, 20).map(id => byId.get(String(id)))
+  if (contextRows.some(row => !row)) return clarify('上次展示的账单已变化，请重新查询明细或输入账单编号。')
+  const billContext = contextRows.map(({ id, amount, category, merchant, occurredAt, note }) =>
+    ({ id, amount, category, merchant: merchant ?? null, occurredAt, note: note ?? null }))
+  const targetId = String(billContext[position].id)
+  const plan = session.mode === 'demo'
+    ? { deleteRequested: true, useReference: true, targetBillId: targetId }
+    : await api.deleteFilter(isDeleteRequest(text) ? text : '删除' + text, billContext)
+  if (!plan?.deleteRequested || !plan.useReference || String(plan.targetBillId) !== targetId) {
+    return clarify('没有明确识别出你指的是哪一笔，请补充账单编号或重新查询明细。')
+  }
+  const matched = matchBillsForDeletion(rows, [], text, { ...plan, billId: targetId, useReference: false }, props.categories)
+  if (!finish()) return
+  if (matched.message) {
+    addMessage(session, 'assistant', matched.message)
+    return
+  }
+  const state = deletions.get(session.id)
+  state.referenceIds = ids.slice()
+  showDeletionMatches(state, matched.matches)
 }
 
 async function readDeletion(session, state, text = '') {
@@ -257,6 +303,7 @@ async function refreshFailedDeletion(session, state, bill, uncertain) {
   if (!currentBill) {
     deletions.delete(session.id)
     session.billReference = (session.billReference || []).filter(id => id !== String(bill.id))
+    session.deletionReference = []
     addMessage(session, 'assistant', uncertain
       ? '该账单当前已不存在，无法判断上次请求是否完成。' : '该账单已不存在，请重新指定目标。')
     emit('recorded', session.mode, { type: 'deleted', month: bill.occurredAt?.slice(0, 7) })
@@ -292,6 +339,7 @@ function confirmDeletion(session = current.value) {
       if (!activeDeletion(session, revision)) return
       deletions.delete(session.id)
       session.billReference = (session.billReference || []).filter(id => id !== String(bill.id))
+      session.deletionReference = []
       addMessage(session, 'assistant', `已删除账单 #${bill.id}：${displayBillTime(bill)} · ¥${props.money(bill.amount)}。`)
       emit('recorded', session.mode, { type: 'deleted', month: bill.occurredAt?.slice(0, 7) })
     } catch (error) {
@@ -312,6 +360,10 @@ async function runAction(session) {
   if (session.action?.stage === 'parse') {
     const action = session.action
     const { request, month } = action
+    if (request.referenceIds) {
+      await prepareReferenceDeletion(session, action, request.referenceIds)
+      return
+    }
     const apiRequest = {
       text: request.text, history: request.history, deleteContext: request.deleteContext,
       pending: request.pending ? {
@@ -366,6 +418,7 @@ async function runAction(session) {
     const receipt = session.mode === 'demo' ? props.saveDemo(actionId, bill) : await api.chatRecord({ actionId, bill })
     session.pending = null
     session.billReference = [String(receipt.billId)]
+    session.deletionReference = session.billReference.slice()
     session.action = query ? { stage: 'query', query } : null
     addMessage(session, 'assistant', `${session.mode === 'demo' ? '演示账本' : '已入账'} · #${receipt.billId}\n${displayBillTime(bill)} · ${bill.category} · ¥${props.money(bill.amount)}`)
     persist()
@@ -429,6 +482,9 @@ function submit() {
   }
   const askedBillId = awaitingBillIds.delete(session.id)
   const state = deletions.get(session.id)
+  const referenceIds = state?.matches.length > 1
+    ? state.matches.map(bill => String(bill.id))
+    : state?.referenceIds || session.deletionReference || []
   if (state) {
     if (cancellation(text)) {
       addMessage(session, 'user', text)
@@ -483,6 +539,7 @@ function submit() {
     if ((mention.id || mention.error) && !isDeleteRequest(text) && !switchingTask(text)) {
       // 重新指定目标时先失效旧引用，编号错误时也不能误改之前的账单。
       session.billReference = []
+      session.deletionReference = []
       if (mention.error) awaitingBillIds.add(session.id)
       addMessage(session, 'user', text)
       if (!mention.error) {
@@ -494,6 +551,7 @@ function submit() {
         mentionedBillIds.set(session.id, mention.id)
         // 用户刚明确指定的单笔目标同时供修改和删除使用，覆盖旧查询结果。
         session.billReference = [mention.id]
+        session.deletionReference = session.billReference.slice()
       }
       addMessage(session, 'assistant', mention.error || `账单 #${mention.id}，你想查看、修改还是删除？`)
       return
@@ -532,6 +590,10 @@ function submit() {
     }
   }
   const active = deletions.get(session.id)
+  // 具体筛选条件仍走原有的多轮解析；序号只能按已展示的账单顺序解释。
+  const hasOrdinal = /(?:倒数)?第[零〇一二两三四五六七八九十百\d]+笔|最后一笔|上一笔/.test(text)
+  const bareReference = /^(?:(?:请|帮我|把|将|就|是|可以)\s*|(?:删除|删掉|删了|删)\s*)*(?:刚才|刚刚)?(?:的)?[这那]笔(?:账单)?(?:(?:删除|删掉|删了|删|吧|。|！|!|\s))*$/.test(text)
+  const relative = active && !explicitBillId(text).id && (hasOrdinal || bareReference)
   const chatMessages = session.messages.filter(message => message.kind !== 'ADVICE')
   const userMessages = chatMessages.flatMap((message, index) => message.role === 'user' ? [index] : [])
   const start = userMessages.at(-6) ?? 0
@@ -540,6 +602,7 @@ function submit() {
     stage: 'parse', month: props.month, revision: active?.revision,
     request: {
       text, history, pending: session.pending, sentAt: Date.now(),
+      ...(relative ? { referenceIds } : {}),
       deleteContext: active ? { operation: 'DELETE', filter: active.filter } : null,
     },
   }

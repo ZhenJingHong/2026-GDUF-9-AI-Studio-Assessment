@@ -34,7 +34,7 @@ export const api = {
   billPage: query => request('/bill/page', { query }),
   add: body => request('/bill', { method: 'POST', body }),
   remove: id => request(`/bill/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  deleteFilter: (text, context = {}) => request('/ai/chat/delete-filter', { method: 'POST', body: { text, ...context } }),
+  deleteFilter: (text, billContext) => request('/ai/chat/delete-filter', { method: 'POST', body: { text, billContext } }),
   removeConfirmed: ({ id, amount, occurredAt, category, merchant, note, createdAt, timePrecision }) =>
     request(`/bill/${encodeURIComponent(id)}/confirmed`, { method: 'DELETE',
       body: { amount, occurredAt, category, merchant, note, createdAt, timePrecision } }),

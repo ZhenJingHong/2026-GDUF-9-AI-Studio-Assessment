@@ -9,6 +9,25 @@ export function isDeleteRequest(text) {
   return /删除|删掉|删了|(?:把|将|帮我|请|想)\s*删|^删|(?:那笔|这笔|账单).{0,12}删|取消.{0,4}(?:那笔|这笔|刚才)/.test(text)
 }
 
+export function deletionReferencePosition(text, count) {
+  const pattern = /(?:倒数)?第([零〇一二两三四五六七八九十百\d]+)笔|最后一笔|上一笔|刚才(?:的)?[那这]笔|刚刚(?:的)?[那这]笔|这笔|那笔/g
+  const ordinals = [...text.matchAll(pattern)].filter(match => !['这笔', '那笔'].includes(match[0]))
+  if (!ordinals.length) return /这笔|那笔/.test(text) ? (count === 1 ? 0 : -1) : null
+  if (ordinals.length !== 1) return -1
+  const [phrase, value] = ordinals[0]
+  if (!value) return phrase === '最后一笔' ? count - 1 : 0
+  const digit = value => '零一二三四五六七八九'.indexOf(value.replace('两', '二'))
+  let n
+  if (/^\d+$/.test(value)) n = Number(value)
+  else if (value.length === 1 && value !== '十') n = digit(value)
+  else if (/^[一二]?十[一二三四五六七八九]?$/.test(value)) {
+    const [tens, units] = value.split('十')
+    n = (tens ? digit(tens) : 1) * 10 + (units ? digit(units) : 0)
+  }
+  if (!(n > 0 && n <= count)) return -1
+  return phrase.startsWith('倒数') ? count - n : n - 1
+}
+
 function validDate(value) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return false
   const date = new Date(value)
